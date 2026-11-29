@@ -1,4 +1,5 @@
 use super::engine::{Engine, resolve};
+use crate::bridge::{self, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
     search::Query,
     tools::{
@@ -15,22 +16,72 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use schemars::{JsonSchema, transform::RestrictFormats};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
-const INSTRUCTIONS: &str = "Read-only tools for local PDF files. Pass an absolute path to a .pdf file. Page numbers are 1-based. Start with document_info and get_outline, then read text in ranges with get_text, passing next_page as from_page until it is null. Pages listed in pages_without_text have no text layer, so say they could not be read instead of skipping them.";
+const INSTRUCTIONS: &str = "Tools for local PDF files. Pass an absolute path to a .pdf file; when this server is attached to a Likoma window, path may be omitted to use the document open there, and get_open_document, get_selection, goto_page, and highlight act on that window. Page numbers are 1-based. Start with document_info and get_outline, then read text in ranges with get_text, passing next_page as from_page until it is null. Pages listed in pages_without_text have no text layer, so say they could not be read instead of skipping them.";
+
+const PATH_DESCRIPTION: &str =
+    "Absolute path to a .pdf file. When attached to Likoma, omit it to use the open document";
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct GotoParams {
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
+    #[schemars(description = "1-based page to show")]
+    page: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct HighlightParams {
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
+    #[schemars(description = "1-based page that holds the text")]
+    page: usize,
+    #[schemars(
+        description = "The exact passage to highlight, as it reads on the page. Matching ignores case, accents, and line breaks"
+    )]
+    text: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Highlighted {
+    page: usize,
+    text: String,
+    message: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct EmptyParams {}
+
+const ATTACHED_TOOLS: [&str; 4] = [
+    "get_open_document",
+    "get_selection",
+    "goto_page",
+    "highlight",
+];
+
+#[derive(Clone)]
+pub(crate) struct Attach {
+    pub endpoint: String,
+    pub token: String,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct PathParams {
-    #[schemars(description = "Absolute path to a .pdf file")]
-    path: String,
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct TextParams {
-    #[schemars(description = "Absolute path to a .pdf file")]
-    path: String,
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
     #[schemars(description = "1-based page to start reading from (default 1)")]
     from_page: Option<usize>,
     #[schemars(description = "Maximum characters to return, at most 100000 (default 20000)")]
@@ -40,8 +91,8 @@ pub(crate) struct TextParams {
 #[derive(Deserialize, JsonSchema)]
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct SearchParams {
-    #[schemars(description = "Absolute path to a .pdf file")]
-    path: String,
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
     #[schemars(description = "Text to find. Matches across line breaks")]
     query: String,
     #[schemars(description = "Match upper and lower case exactly (default false)")]
@@ -55,15 +106,152 @@ pub(crate) struct SearchParams {
 #[derive(Clone)]
 pub(crate) struct PdfServer {
     engine: Engine,
+    attach: Option<Attach>,
     tool_router: ToolRouter<Self>,
+}
+
+impl PdfServer {
+    async fn reader(&self, request: Request) -> Result<Reply, String> {
+        let Some(attach) = self.attach.clone() else {
+            return Err("this server is not attached to a Likoma window".into());
+        };
+        let reply = tokio::task::spawn_blocking(move || {
+            bridge::call(&attach.endpoint, &attach.token, request)
+        })
+        .await
+        .map_err(|error| format!("the request to Likoma failed: {error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+        match reply {
+            Reply::Error { message } => Err(message),
+            reply => Ok(reply),
+        }
+    }
+
+    async fn open_document(&self, path: Option<String>) -> Result<TabInfo, String> {
+        match self.reader(Request::Tab { path }).await? {
+            Reply::Tab(tab) => Ok(tab),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
+    }
+
+    async fn target(&self, path: Option<String>) -> Result<PathBuf, String> {
+        match path.filter(|path| !path.trim().is_empty()) {
+            Some(path) => resolve(&path),
+            None if self.attach.is_some() => resolve(&self.open_document(None).await?.path),
+            None => Err("path is required".into()),
+        }
+    }
 }
 
 #[tool_router]
 impl PdfServer {
-    pub fn new(engine: Engine) -> Self {
+    pub fn new(engine: Engine, attach: Option<Attach>) -> Self {
+        let mut tool_router = Self::tool_router();
+        if attach.is_none() {
+            for name in ATTACHED_TOOLS {
+                tool_router.remove_route(name);
+            }
+        }
         Self {
             engine,
-            tool_router: Self::tool_router(),
+            attach,
+            tool_router,
+        }
+    }
+
+    #[tool(
+        description = "The document open in the attached Likoma window: path, title, current 1-based page, page count, and whether it is still locked by a password",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_open_document(
+        &self,
+        Parameters(_): Parameters<EmptyParams>,
+    ) -> Result<Json<TabInfo>, String> {
+        self.open_document(None).await.map(Json)
+    }
+
+    #[tool(
+        description = "The text the user has selected in the attached Likoma window, with its 1-based page. text is null when nothing is selected",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_selection(
+        &self,
+        Parameters(_): Parameters<EmptyParams>,
+    ) -> Result<Json<SelectionInfo>, String> {
+        match self.reader(Request::Selection).await? {
+            Reply::Selection(selection) => Ok(Json(selection)),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
+    }
+
+    #[tool(
+        description = "Show a 1-based page in the attached Likoma window, switching to the tab that holds path when given",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn goto_page(
+        &self,
+        Parameters(params): Parameters<GotoParams>,
+    ) -> Result<String, String> {
+        let path = match params.path {
+            Some(path) => Some(resolve(&path)?.to_string_lossy().into_owned()),
+            None => None,
+        };
+        match self
+            .reader(Request::GotoPage {
+                path,
+                page: params.page,
+            })
+            .await?
+        {
+            Reply::Done { message } => Ok(message),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
+    }
+
+    #[tool(
+        description = "Highlight a passage in the attached Likoma window. The highlight is added as an unsaved change the user can undo or save. Quote the passage exactly as it reads on the page",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn highlight(
+        &self,
+        Parameters(params): Parameters<HighlightParams>,
+    ) -> Result<Json<Highlighted>, String> {
+        if params.text.trim().is_empty() {
+            return Err("text must not be empty".into());
+        }
+        let path = self.target(params.path).await?;
+        let located = self
+            .engine
+            .locate(path.clone(), params.page, params.text)
+            .await?;
+        let rects = located
+            .rects
+            .iter()
+            .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+            .collect();
+        match self
+            .reader(Request::Highlight {
+                path: path.to_string_lossy().into_owned(),
+                page: params.page,
+                quote: located.quote.clone(),
+                rects,
+            })
+            .await?
+        {
+            Reply::Done { message } => Ok(Json(Highlighted {
+                page: params.page,
+                text: located.quote,
+                message,
+            })),
+            _ => Err("Likoma sent an unexpected reply".into()),
         }
     }
 
@@ -75,7 +263,10 @@ impl PdfServer {
         &self,
         Parameters(params): Parameters<PathParams>,
     ) -> Result<Json<DocumentInfo>, String> {
-        self.engine.info(resolve(&params.path)?).await.map(Json)
+        self.engine
+            .info(self.target(params.path).await?)
+            .await
+            .map(Json)
     }
 
     #[tool(
@@ -86,7 +277,10 @@ impl PdfServer {
         &self,
         Parameters(params): Parameters<PathParams>,
     ) -> Result<Json<Outline>, String> {
-        self.engine.outline(resolve(&params.path)?).await.map(Json)
+        self.engine
+            .outline(self.target(params.path).await?)
+            .await
+            .map(Json)
     }
 
     #[tool(
@@ -99,7 +293,7 @@ impl PdfServer {
     ) -> Result<Json<TextRange>, String> {
         self.engine
             .text(
-                resolve(&params.path)?,
+                self.target(params.path).await?,
                 params.from_page.unwrap_or(1),
                 params.max_chars.unwrap_or(DEFAULT_MAX_CHARS),
             )
@@ -125,7 +319,7 @@ impl PdfServer {
         };
         self.engine
             .search(
-                resolve(&params.path)?,
+                self.target(params.path).await?,
                 query,
                 params.max_results.unwrap_or(DEFAULT_MAX_RESULTS),
             )

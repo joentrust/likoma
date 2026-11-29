@@ -2874,3 +2874,172 @@ fn zoom_field_and_modifier_wheel_zoom_around_the_pointer(cx: &mut TestAppContext
     assert_eq!(zoom(cx), Some(200));
     cx.read(|cx| assert_eq!(reader.read(cx).chrome.overlay, chrome::Overlay::None));
 }
+
+#[gpui::test]
+fn attached_agent_calls_read_the_tab_move_pages_and_add_highlights(cx: &mut TestAppContext) {
+    use crate::bridge::{Reply, Request};
+    use crate::pdf::markup::Edit;
+
+    let (_sender, events) = async_channel::bounded(2);
+    let (reader, cx) = cx
+        .add_window_view(|window, cx| Reader::new(Vec::new(), Worker::idle(), events, window, cx));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let reading = root
+        .join("tests/fixtures/reading.pdf")
+        .canonicalize()
+        .unwrap();
+    cx.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            assert!(matches!(
+                reader.answer_call(&Request::Tab { path: None }, window, cx),
+                Reply::Error { message } if message.contains("No document")
+            ));
+            load_document(reader, window, cx, 3);
+            let Reply::Tab(tab) = reader.answer_call(&Request::Tab { path: None }, window, cx)
+            else {
+                panic!("expected the open tab");
+            };
+            assert_eq!(tab.page, 1);
+            assert_eq!(tab.page_count, 3);
+            assert_eq!(PathBuf::from(&tab.path), reading);
+            assert!(!tab.locked);
+            assert!(matches!(
+                reader.answer_call(
+                    &Request::Tab {
+                        path: Some("/nowhere/else.pdf".into())
+                    },
+                    window,
+                    cx
+                ),
+                Reply::Error { message } if message.contains("not open")
+            ));
+            assert!(matches!(
+                reader.answer_call(&Request::Selection, window, cx),
+                Reply::Selection(selection) if selection.text.is_none()
+            ));
+            assert!(matches!(
+                reader.answer_call(&Request::GotoPage { path: None, page: 9 }, window, cx),
+                Reply::Error { message } if message.contains("3 pages")
+            ));
+            assert!(matches!(
+                reader.answer_call(&Request::GotoPage { path: None, page: 3 }, window, cx),
+                Reply::Done { .. }
+            ));
+            assert_eq!(reader.tabs.current().unwrap().page, 2);
+            let highlight = |rects: Vec<[f32; 4]>| Request::Highlight {
+                path: reading.to_string_lossy().into_owned(),
+                page: 1,
+                quote: "step aside".into(),
+                rects,
+            };
+            assert!(matches!(
+                reader.answer_call(&highlight(vec![[0.5, 0.5, 0.2, 0.6], [f32::NAN, 0.0, 1.0, 1.0]]), window, cx),
+                Reply::Error { message } if message.contains("no position")
+            ));
+            assert!(matches!(
+                reader.answer_call(&highlight(vec![[0.1, 0.2, 0.4, 0.23]]), window, cx),
+                Reply::Done { message } if message.contains("page 1")
+            ));
+            let tab = reader.tabs.current().unwrap();
+            assert!(tab.modified());
+            let Edit::Markup(markup) = &tab.edits[0] else {
+                panic!("expected a highlight");
+            };
+            assert_eq!(markup.quote, "step aside");
+            assert_eq!(markup.pages[0].page, 0);
+            assert_eq!(markup.pages[0].rects[0].right, 0.4);
+            reader.tabs.current_mut().unwrap().lock = Some(tabs::Lock::Asking);
+            assert!(matches!(
+                reader.answer_call(&highlight(vec![[0.1, 0.2, 0.4, 0.23]]), window, cx),
+                Reply::Error { message } if message.contains("locked")
+            ));
+        })
+    });
+}
+
+#[gpui::test]
+fn agent_highlights_wait_for_the_user_unless_always_allowed(cx: &mut TestAppContext) {
+    use crate::agent::conversation::Entry;
+    use crate::bridge::{Call, Reply, Request};
+
+    let (_sender, events) = async_channel::bounded(2);
+    let (reader, cx) = cx
+        .add_window_view(|window, cx| Reader::new(Vec::new(), Worker::idle(), events, window, cx));
+    let reading = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/reading.pdf")
+        .canonicalize()
+        .unwrap();
+    let request = || Request::Highlight {
+        path: reading.to_string_lossy().into_owned(),
+        page: 1,
+        quote: "step aside".into(),
+        rects: vec![[0.1, 0.2, 0.4, 0.23]],
+    };
+    let pending = |reader: &Reader| -> Vec<u64> {
+        reader
+            .agent
+            .conversation
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Permission {
+                    request,
+                    chosen: None,
+                    ..
+                } => Some(*request),
+                _ => None,
+            })
+            .collect()
+    };
+    cx.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            load_document(reader, window, cx, 3);
+            let edits = |reader: &Reader| reader.tabs.current().unwrap().edits.len();
+
+            let (call, answer) = Call::new(request());
+            reader.receive_highlight(call, cx);
+            assert!(answer.try_recv().is_err());
+            assert_eq!(edits(reader), 0);
+            let asked = pending(reader);
+            assert_eq!(asked.len(), 1);
+            reader.answer_permission(asked[0], Some(("once".into(), "Allow once".into())), cx);
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Done { .. }));
+            assert_eq!(edits(reader), 1);
+
+            let (call, answer) = Call::new(request());
+            reader.receive_highlight(call, cx);
+            reader.answer_permission(pending(reader)[0], None, cx);
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Error { message } if message.contains("declined")));
+            assert_eq!(edits(reader), 1);
+
+            let (call, answer) = Call::new(request());
+            reader.receive_highlight(call, cx);
+            reader.decline_waiting_calls();
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Error { .. }));
+            assert!(pending(reader).is_empty());
+
+            let (call, answer) = Call::new(request());
+            reader.receive_highlight(call, cx);
+            reader.answer_permission(
+                pending(reader)[0],
+                Some(("always".into(), "Always allow highlights".into())),
+                cx,
+            );
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Done { .. }));
+            let (call, answer) = Call::new(request());
+            reader.receive_highlight(call, cx);
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Done { .. }));
+            assert!(pending(reader).is_empty());
+            assert_eq!(edits(reader), 3);
+
+            let (call, answer) = Call::new(Request::Highlight {
+                path: "/nowhere.pdf".into(),
+                page: 1,
+                quote: "x".into(),
+                rects: vec![],
+            });
+            reader.receive_highlight(call, cx);
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Error { .. }));
+        })
+    });
+}

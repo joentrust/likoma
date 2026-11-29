@@ -215,7 +215,7 @@ pub(super) fn characters(page: &PdfPage<'_>) -> Option<Vec<char>> {
     )
 }
 
-pub(super) fn extract(page: &PdfPage<'_>, current: impl Fn() -> bool) -> Result<PageText> {
+pub(crate) fn extract(page: &PdfPage<'_>, current: impl Fn() -> bool) -> Result<PageText> {
     let geometry = Geometry::of(page)?;
     let links = links(page, &geometry);
     let text = page.text()?;

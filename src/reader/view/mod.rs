@@ -90,6 +90,8 @@ impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drive_scroll_probe(window, cx);
         self.drive_zoom_probe(window, cx);
+        self.serve_agent_calls(window, cx);
+        self.resolve_citation();
         self.fit_presentation(window);
         self.request(window);
         let theme = self.chrome.theme;

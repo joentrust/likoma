@@ -172,6 +172,21 @@ impl Conversation {
         }
     }
 
+    pub fn choice(&self, request: u64, id: &str) -> Option<(&str, ChoiceKind)> {
+        self.entries.iter().find_map(|entry| match entry {
+            Entry::Permission {
+                request: known,
+                title,
+                choices,
+                ..
+            } if *known == request => choices
+                .iter()
+                .find(|choice| choice.id == id)
+                .map(|choice| (title.as_str(), choice.kind)),
+            _ => None,
+        })
+    }
+
     pub fn last_answer(&self) -> Option<&str> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::Answer(text) => Some(text.as_str()),
@@ -210,6 +225,10 @@ pub fn tool_label(title: &str) -> String {
         "get_outline" => "Read outline".into(),
         "get_text" => "Read text".into(),
         "search" => "Search".into(),
+        "get_open_document" => "Read open document".into(),
+        "get_selection" => "Read selection".into(),
+        "goto_page" => "Go to page".into(),
+        "highlight" => "Highlight".into(),
         other => other.to_string(),
     }
 }

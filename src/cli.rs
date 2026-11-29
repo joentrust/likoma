@@ -8,7 +8,7 @@ pub const VERSION_LINE: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_
 pub enum Command {
     Open(Vec<PathBuf>),
     Check(PathBuf),
-    Mcp,
+    Mcp(Option<String>),
     Version,
 }
 
@@ -18,7 +18,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
         return Ok(Command::Open(Vec::new()));
     };
     match first.to_str() {
-        Some("mcp") => Ok(Command::Mcp),
+        Some("mcp") => match (args.next(), args.next(), args.next()) {
+            (None, _, _) => Ok(Command::Mcp(None)),
+            (Some(flag), Some(endpoint), None) if flag == "--attach" => {
+                Ok(Command::Mcp(Some(endpoint.to_string_lossy().into_owned())))
+            }
+            _ => bail!("Usage: likoma mcp [--attach <endpoint>]"),
+        },
         Some("--version") => Ok(Command::Version),
         Some("--check") => match (args.next(), args.next()) {
             (Some(path), None) => Ok(Command::Check(PathBuf::from(path))),
@@ -57,7 +63,13 @@ mod tests {
     #[test]
     fn version_and_mcp_are_recognized() {
         assert_eq!(run(&["--version"]).unwrap(), Command::Version);
-        assert_eq!(run(&["mcp"]).unwrap(), Command::Mcp);
+        assert_eq!(run(&["mcp"]).unwrap(), Command::Mcp(None));
+        assert_eq!(
+            run(&["mcp", "--attach", "unix:/tmp/a.sock"]).unwrap(),
+            Command::Mcp(Some("unix:/tmp/a.sock".into()))
+        );
+        assert!(run(&["mcp", "--attach"]).is_err());
+        assert!(run(&["mcp", "--other", "x"]).is_err());
     }
 
     #[test]

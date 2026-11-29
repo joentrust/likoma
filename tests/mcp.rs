@@ -19,9 +19,17 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
+        Self::launch(&["mcp"], None)
+    }
+
+    fn launch(args: &[&str], token: Option<&str>) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_likoma"))
-            .arg("mcp")
+        let mut command = Command::new(env!("CARGO_BIN_EXE_likoma"));
+        if let Some(token) = token {
+            command.env("LIKOMA_ATTACH_TOKEN", token);
+        }
+        let mut child = command
+            .args(args)
             .env("PDFIUM_LIBRARY_PATH", root.join("vendor/pdfium/lib"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -196,4 +204,137 @@ fn mcp_server_serves_read_only_pdf_tools_over_stdio() {
 
     let status = session.close();
     assert!(status.success(), "server exited with {status}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires PDFium installed by scripts/setup_pdfium.py"]
+fn attached_mcp_server_acts_on_the_open_window() {
+    use std::os::unix::net::UnixListener;
+
+    let folder = std::env::temp_dir().join(format!("likoma-mcp-attach-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let socket = folder.join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let reading = fixture("reading.pdf");
+    let open = PathBuf::from(&reading).canonicalize().unwrap();
+    let (seen, requests) = mpsc::channel::<Value>();
+    let path_for_reader = open.to_string_lossy().into_owned();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let reply = if request["token"] != "secret" {
+                json!({"reply": "error", "message": "The attach token is not valid."})
+            } else {
+                match request["request"].as_str().unwrap() {
+                    "tab" => {
+                        json!({"reply": "tab", "path": path_for_reader, "title": "reading.pdf", "page": 2, "page_count": 3, "locked": false})
+                    }
+                    "selection" => {
+                        json!({"reply": "selection", "path": path_for_reader, "page": 1, "text": "Begin with the page"})
+                    }
+                    "goto_page" => {
+                        json!({"reply": "done", "message": "Showing page 3 of reading.pdf."})
+                    }
+                    "highlight" => {
+                        json!({"reply": "done", "message": "Highlighted on page 1 of reading.pdf."})
+                    }
+                    other => json!({"reply": "error", "message": other}),
+                }
+            };
+            seen.send(request).unwrap();
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+
+    let endpoint = format!("unix:{}", socket.display());
+    let mut session = Session::launch(&["mcp", "--attach", &endpoint], Some("secret"));
+    session.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "likoma-test", "version": "1"}
+        }),
+    );
+    session.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = session.request("tools/list", json!({}));
+    let mut names: Vec<String> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "document_info",
+            "get_open_document",
+            "get_outline",
+            "get_selection",
+            "get_text",
+            "goto_page",
+            "highlight",
+            "search"
+        ]
+    );
+
+    let tab = session.call("get_open_document", json!({}));
+    assert_eq!(tab["structuredContent"]["page"], 2);
+    assert_eq!(requests.recv().unwrap()["request"], "tab");
+
+    let info = session.call("document_info", json!({}));
+    assert_eq!(info["structuredContent"]["page_count"], 3, "{info}");
+    assert_eq!(requests.recv().unwrap()["request"], "tab");
+
+    let selection = session.call("get_selection", json!({}));
+    assert_eq!(
+        selection["structuredContent"]["text"],
+        "Begin with the page"
+    );
+    requests.recv().unwrap();
+
+    let moved = session.call("goto_page", json!({"page": 3}));
+    assert_ne!(moved["isError"], true, "{moved}");
+    let goto = requests.recv().unwrap();
+    assert_eq!(goto["page"], 3);
+    assert!(goto["path"].is_null());
+
+    let marked = session.call("highlight", json!({"page": 1, "text": "Step  Aside"}));
+    assert_ne!(marked["isError"], true, "{marked}");
+    assert_eq!(marked["structuredContent"]["text"], "step aside");
+    assert_eq!(requests.recv().unwrap()["request"], "tab");
+    let highlight = requests.recv().unwrap();
+    assert_eq!(highlight["request"], "highlight");
+    assert_eq!(highlight["page"], 1);
+    assert_eq!(highlight["path"], json!(open.to_string_lossy()));
+    let rects = highlight["rects"].as_array().unwrap();
+    assert!(!rects.is_empty());
+    for rect in rects {
+        let [left, top, right, bottom] = [0, 1, 2, 3].map(|index| rect[index].as_f64().unwrap());
+        assert!(0.0 <= left && left < right && right <= 1.0, "{rect}");
+        assert!(0.0 <= top && top < bottom && bottom <= 1.0, "{rect}");
+    }
+
+    let missing = session.call(
+        "highlight",
+        json!({"page": 1, "text": "not on this page at all"}),
+    );
+    assert_eq!(missing["isError"], true);
+    assert!(
+        missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("was not found on page 1")
+    );
+    requests.recv().unwrap();
+
+    let status = session.close();
+    assert!(status.success(), "server exited with {status}");
+    std::fs::remove_dir_all(&folder).unwrap();
 }
