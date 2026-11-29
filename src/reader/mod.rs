@@ -21,6 +21,7 @@ mod reading;
 mod scheduling;
 mod search;
 mod selection;
+mod sharing;
 mod signing;
 mod sketching;
 mod tabs;

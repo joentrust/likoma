@@ -1,5 +1,5 @@
 use super::engine::{Engine, resolve};
-use crate::bridge::{self, Reply, Request, SelectionInfo, TabInfo};
+use crate::bridge::{self, Mark, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
     search::Query,
     tools::{
@@ -19,7 +19,7 @@ use schemars::{JsonSchema, transform::RestrictFormats};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const INSTRUCTIONS: &str = "Tools for local PDF files. Pass an absolute path to a .pdf file; when this server is attached to a Likoma window, path may be omitted to use the document open there, and get_open_document, get_selection, goto_page, and highlight act on that window. Page numbers are 1-based. Start with document_info and get_outline, then read text in ranges with get_text, passing next_page as from_page until it is null. Pages listed in pages_without_text have no text layer, so say they could not be read instead of skipping them.";
+const INSTRUCTIONS: &str = "Tools for local PDF files. Pass an absolute path to a .pdf file; when this server is attached to a Likoma window, path may be omitted to use the document open there, get_open_documents lists every PDF the user shared with you, and get_open_document, get_selection, goto_page, and highlight act on that window. Pass several passages to one highlight call so the user approves them together. Page numbers are 1-based. Start with document_info and get_outline, then read text in ranges with get_text, passing next_page as from_page until it is null. Pages listed in pages_without_text have no text layer, so say they could not be read instead of skipping them.";
 
 const PATH_DESCRIPTION: &str =
     "Absolute path to a .pdf file. When attached to Likoma, omit it to use the open document";
@@ -33,9 +33,11 @@ pub(crate) struct GotoParams {
     page: usize,
 }
 
+const MAX_HIGHLIGHTS: usize = 20;
+
 #[derive(Deserialize, JsonSchema)]
 #[schemars(transform = RestrictFormats::default())]
-pub(crate) struct HighlightParams {
+pub(crate) struct Passage {
     #[schemars(description = PATH_DESCRIPTION)]
     path: Option<String>,
     #[schemars(description = "1-based page that holds the text")]
@@ -46,10 +48,25 @@ pub(crate) struct HighlightParams {
     text: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct HighlightParams {
+    #[schemars(
+        description = "Passages to highlight, at most 20, in one or more of the shared documents. The user approves them together"
+    )]
+    passages: Vec<Passage>,
+}
+
 #[derive(Serialize, JsonSchema)]
-pub(crate) struct Highlighted {
+pub(crate) struct HighlightedPassage {
+    path: String,
     page: usize,
     text: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Highlighted {
+    passages: Vec<HighlightedPassage>,
     message: String,
 }
 
@@ -57,8 +74,9 @@ pub(crate) struct Highlighted {
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct EmptyParams {}
 
-const ATTACHED_TOOLS: [&str; 4] = [
+const ATTACHED_TOOLS: [&str; 5] = [
     "get_open_document",
+    "get_open_documents",
     "get_selection",
     "goto_page",
     "highlight",
@@ -171,6 +189,20 @@ impl PdfServer {
     }
 
     #[tool(
+        description = "Every PDF the user shared with you from the attached Likoma window: path, title, current 1-based page, page count, whether it is locked, and which one is in front",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_open_documents(
+        &self,
+        Parameters(_): Parameters<EmptyParams>,
+    ) -> Result<Json<OpenDocuments>, String> {
+        match self.reader(Request::Tabs).await? {
+            Reply::Tabs(documents) => Ok(Json(documents)),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
+    }
+
+    #[tool(
         description = "The text the user has selected in the attached Likoma window, with its 1-based page. text is null when nothing is selected",
         annotations(read_only_hint = true)
     )]
@@ -213,7 +245,7 @@ impl PdfServer {
     }
 
     #[tool(
-        description = "Highlight a passage in the attached Likoma window. The highlight is added as an unsaved change the user can undo or save. Quote the passage exactly as it reads on the page",
+        description = "Highlight passages in the documents shared from the attached Likoma window. Each highlight is added as an unsaved change the user can undo or save in its own document. Quote each passage exactly as it reads on the page, and send related passages in one call",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -224,33 +256,46 @@ impl PdfServer {
         &self,
         Parameters(params): Parameters<HighlightParams>,
     ) -> Result<Json<Highlighted>, String> {
-        if params.text.trim().is_empty() {
-            return Err("text must not be empty".into());
+        if params.passages.is_empty() {
+            return Err("passages must not be empty".into());
         }
-        let path = self.target(params.path).await?;
-        let located = self
-            .engine
-            .locate(path.clone(), params.page, params.text)
-            .await?;
-        let rects = located
-            .rects
-            .iter()
-            .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
-            .collect();
-        match self
-            .reader(Request::Highlight {
+        if params.passages.len() > MAX_HIGHLIGHTS {
+            return Err(format!(
+                "At most {MAX_HIGHLIGHTS} passages can be highlighted at once."
+            ));
+        }
+        let mut marks = Vec::with_capacity(params.passages.len());
+        for (position, passage) in params.passages.into_iter().enumerate() {
+            if passage.text.trim().is_empty() {
+                return Err(format!("Passage {} has no text.", position + 1));
+            }
+            let path = self.target(passage.path).await?;
+            let located = self
+                .engine
+                .locate(path.clone(), passage.page, passage.text)
+                .await
+                .map_err(|error| format!("Passage {}: {error}", position + 1))?;
+            marks.push(Mark {
                 path: path.to_string_lossy().into_owned(),
-                page: params.page,
-                quote: located.quote.clone(),
-                rects,
+                page: passage.page,
+                quote: located.quote,
+                rects: located
+                    .rects
+                    .iter()
+                    .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+                    .collect(),
+            });
+        }
+        let passages = marks
+            .iter()
+            .map(|mark| HighlightedPassage {
+                path: mark.path.clone(),
+                page: mark.page,
+                text: mark.quote.clone(),
             })
-            .await?
-        {
-            Reply::Done { message } => Ok(Json(Highlighted {
-                page: params.page,
-                text: located.quote,
-                message,
-            })),
+            .collect();
+        match self.reader(Request::Highlight { marks }).await? {
+            Reply::Done { message } => Ok(Json(Highlighted { passages, message })),
             _ => Err("Likoma sent an unexpected reply".into()),
         }
     }

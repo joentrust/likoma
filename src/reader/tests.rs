@@ -490,8 +490,18 @@ fn load_document(
     cx: &mut gpui::Context<Reader>,
     count: usize,
 ) {
+    load_fixture(reader, window, cx, "reading.pdf", count);
+}
+
+fn load_fixture(
+    reader: &mut Reader,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<Reader>,
+    name: &str,
+    count: usize,
+) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    reader.open_paths(vec![root.join("tests/fixtures/reading.pdf")], window, cx);
+    reader.open_paths(vec![root.join("tests/fixtures").join(name)], window, cx);
     let generation = reader.generation;
     let view = reader.last_request.as_ref().unwrap().0.clone();
     reader.receive(
@@ -1920,11 +1930,24 @@ fn every_screen_renders_and_survives_hover_in_both_themes(cx: &mut TestAppContex
         ("agent-empty", |r, _, _| r.agent.open = true),
         ("agent-conversation", |r, _, _| {
             use crate::agent::conversation::{
-                Choice, ChoiceKind, PlanStep, Status, ToolRow, Update,
+                Choice, ChoiceKind, PlanStep, Source, Status, ToolRow, Update,
             };
             r.agent.open = true;
             let conversation = &mut r.agent.conversation;
-            conversation.ask("Summarize this document.", "reading.pdf, 3 pages");
+            conversation.ask(
+                "Summarize this document.",
+                "reading, outline",
+                vec![
+                    Source {
+                        label: "reading".into(),
+                        path: "/papers/reading.pdf".into(),
+                    },
+                    Source {
+                        label: "outline".into(),
+                        path: "/papers/outline.pdf".into(),
+                    },
+                ],
+            );
             conversation.apply(Update::Plan(vec![
                 PlanStep {
                     text: "Get the document outline".into(),
@@ -1939,15 +1962,23 @@ fn every_screen_renders_and_survives_hover_in_both_themes(cx: &mut TestAppContex
                 id: "t1".into(),
                 title: "Read text".into(),
                 detail: "From page 1".into(),
+                path: Some("/papers/outline.pdf".into()),
                 status: Status::Done,
             }));
             conversation.apply(Update::Text(
-                "## Summary\nA short essay about reading (p. 1).\n\n- Margins give rhythm (p. 2)"
+                "## Summary\nA short essay about reading (reading, p. 1).\n\n- Margins give rhythm (outline p. 2)"
                     .into(),
             ));
             conversation.permission(
                 1,
-                "highlight".into(),
+                "Allow the agent to add 2 highlights in 2 documents?".into(),
+                vec![
+                    ("reading".into(), "p. 1 \u{201c}step aside\u{201d}".into()),
+                    (
+                        "outline".into(),
+                        "p. 2 \u{201c}Begin with the page\u{201d}".into(),
+                    ),
+                ],
                 vec![
                     Choice {
                         id: "yes".into(),
@@ -2877,7 +2908,7 @@ fn zoom_field_and_modifier_wheel_zoom_around_the_pointer(cx: &mut TestAppContext
 
 #[gpui::test]
 fn attached_agent_calls_read_the_tab_move_pages_and_add_highlights(cx: &mut TestAppContext) {
-    use crate::bridge::{Reply, Request};
+    use crate::bridge::{Mark, Reply, Request};
     use crate::pdf::markup::Edit;
 
     let (_sender, events) = async_channel::bounded(2);
@@ -2927,10 +2958,12 @@ fn attached_agent_calls_read_the_tab_move_pages_and_add_highlights(cx: &mut Test
             ));
             assert_eq!(reader.tabs.current().unwrap().page, 2);
             let highlight = |rects: Vec<[f32; 4]>| Request::Highlight {
-                path: reading.to_string_lossy().into_owned(),
-                page: 1,
-                quote: "step aside".into(),
-                rects,
+                marks: vec![Mark {
+                    path: reading.to_string_lossy().into_owned(),
+                    page: 1,
+                    quote: "step aside".into(),
+                    rects,
+                }],
             };
             assert!(matches!(
                 reader.answer_call(&highlight(vec![[0.5, 0.5, 0.2, 0.6], [f32::NAN, 0.0, 1.0, 1.0]]), window, cx),
@@ -2960,7 +2993,7 @@ fn attached_agent_calls_read_the_tab_move_pages_and_add_highlights(cx: &mut Test
 #[gpui::test]
 fn agent_highlights_wait_for_the_user_unless_always_allowed(cx: &mut TestAppContext) {
     use crate::agent::conversation::Entry;
-    use crate::bridge::{Call, Reply, Request};
+    use crate::bridge::{Call, Mark, Reply, Request};
 
     let (_sender, events) = async_channel::bounded(2);
     let (reader, cx) = cx
@@ -2970,10 +3003,12 @@ fn agent_highlights_wait_for_the_user_unless_always_allowed(cx: &mut TestAppCont
         .canonicalize()
         .unwrap();
     let request = || Request::Highlight {
-        path: reading.to_string_lossy().into_owned(),
-        page: 1,
-        quote: "step aside".into(),
-        rects: vec![[0.1, 0.2, 0.4, 0.23]],
+        marks: vec![Mark {
+            path: reading.to_string_lossy().into_owned(),
+            page: 1,
+            quote: "step aside".into(),
+            rects: vec![[0.1, 0.2, 0.4, 0.23]],
+        }],
     };
     let pending = |reader: &Reader| -> Vec<u64> {
         reader
@@ -3033,13 +3068,166 @@ fn agent_highlights_wait_for_the_user_unless_always_allowed(cx: &mut TestAppCont
             assert_eq!(edits(reader), 3);
 
             let (call, answer) = Call::new(Request::Highlight {
-                path: "/nowhere.pdf".into(),
-                page: 1,
-                quote: "x".into(),
-                rects: vec![],
+                marks: vec![Mark {
+                    path: "/nowhere.pdf".into(),
+                    page: 1,
+                    quote: "x".into(),
+                    rects: vec![],
+                }],
             });
             reader.receive_highlight(call, cx);
             assert!(matches!(answer.try_recv().unwrap(), Reply::Error { .. }));
+        })
+    });
+}
+
+#[gpui::test]
+fn shared_tabs_limit_the_agent_and_batch_highlights_across_documents(cx: &mut TestAppContext) {
+    use crate::agent::conversation::Entry;
+    use crate::bridge::{Call, Mark, Reply, Request};
+
+    let (_sender, events) = async_channel::bounded(2);
+    let (reader, cx) = cx
+        .add_window_view(|window, cx| Reader::new(Vec::new(), Worker::idle(), events, window, cx));
+    let fixture = |name: &str| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (reading, outline) = (fixture("reading.pdf"), fixture("outline.pdf"));
+    let mark = |path: &str, page: usize| Mark {
+        path: path.into(),
+        page,
+        quote: "a passage".into(),
+        rects: vec![[0.1, 0.2, 0.4, 0.23]],
+    };
+    cx.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            load_fixture(reader, window, cx, "reading.pdf", 3);
+            load_fixture(reader, window, cx, "outline.pdf", 4);
+            assert_eq!(reader.tabs.active, 1);
+            assert_eq!(reader.shared_tabs(), [1]);
+            assert!(matches!(
+                reader.answer_call(&Request::Tab { path: Some(reading.clone()) }, window, cx),
+                Reply::Error { message } if message.contains("not shared")
+            ));
+            reader.activate_tab(0, window, cx);
+            assert_eq!(reader.shared_tabs(), [0]);
+
+            let outline_session = reader.tabs.entries[1].session;
+            reader.toggle_shared(outline_session, cx);
+            assert_eq!(reader.shared_tabs(), [0, 1]);
+            reader.activate_tab(1, window, cx);
+            assert_eq!(reader.shared_tabs(), [1, 0]);
+            let Reply::Tabs(open) = reader.answer_call(&Request::Tabs, window, cx) else {
+                panic!("expected the shared documents");
+            };
+            assert_eq!(open.documents.len(), 2);
+            assert!(open.documents[0].active);
+            assert_eq!(open.documents[1].path, reading);
+            let sources = reader.sources(&reader.shared_tabs());
+            assert_eq!(sources[0].0.label, "outline");
+            assert_eq!(sources[1].1, 1);
+
+            let (call, answer) = Call::new(Request::Highlight {
+                marks: vec![mark(&reading, 1), mark(&outline, 2)],
+            });
+            reader.receive_highlight(call, cx);
+            assert!(answer.try_recv().is_err());
+            let Some(Entry::Permission {
+                request,
+                title,
+                items,
+                choices,
+                ..
+            }) = reader.agent.conversation.entries.last().cloned()
+            else {
+                panic!("expected an approval");
+            };
+            assert!(title.contains("2 highlights in 2 documents"), "{title}");
+            assert_eq!(items[0].0, "reading");
+            assert!(items[1].1.starts_with("p. 2"));
+            assert_eq!(choices[0].name, "Allow all 2");
+            reader.answer_permission(request, Some((choices[0].id.clone(), choices[0].name.clone())), cx);
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Done { .. }));
+            assert!(reader.tabs.entries.iter().all(|tab| tab.edits.len() == 1));
+            assert!(matches!(
+                reader.agent.conversation.entries.last(),
+                Some(Entry::Notice(text)) if text.starts_with("2 highlights added")
+            ));
+
+            let (call, answer) = Call::new(Request::Highlight {
+                marks: vec![mark(&reading, 1), mark(&outline, 9)],
+            });
+            reader.receive_highlight(call, cx);
+            assert!(matches!(answer.try_recv().unwrap(), Reply::Error { message } if message.contains("Page 9")));
+
+            reader.tabs.entries[0].discard();
+            reader.close_tab_now(0, window, cx);
+            assert_eq!(reader.shared_tabs(), [0]);
+            assert!(matches!(
+                reader.agent.conversation.entries.last(),
+                Some(Entry::Notice(text)) if text.starts_with("reading was closed")
+            ));
+            reader.toggle_shared(outline_session, cx);
+            assert!(reader.agent.scope.is_none());
+            assert_eq!(reader.shared_tabs(), [0]);
+        })
+    });
+}
+
+#[gpui::test]
+fn citations_open_their_document_and_return_to_the_reading_place(cx: &mut TestAppContext) {
+    let (_sender, events) = async_channel::bounded(2);
+    let (reader, cx) = cx
+        .add_window_view(|window, cx| Reader::new(Vec::new(), Worker::idle(), events, window, cx));
+    let outline = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/outline.pdf")
+        .canonicalize()
+        .unwrap();
+    cx.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            load_fixture(reader, window, cx, "outline.pdf", 4);
+            load_fixture(reader, window, cx, "reading.pdf", 3);
+            reader.jump(2, None, window, cx);
+            assert_eq!(reader.tabs.current().unwrap().page, 2);
+            let reading_session = reader.tabs.current().unwrap().session;
+
+            reader.cite(Some(outline.clone()), 3, vec!["begin".into()], window, cx);
+            let tab = reader.tabs.current().unwrap();
+            assert_eq!(tab.path, outline);
+            assert_eq!(tab.page, 2);
+            assert_eq!(reader.agent.back, Some((reading_session, 2)));
+            assert_eq!(
+                reader.citation_return().as_deref(),
+                Some("Back to reading, p. 3")
+            );
+
+            reader.return_from_citation(window, cx);
+            assert_eq!(reader.tabs.current().unwrap().session, reading_session);
+            assert_eq!(reader.tabs.current().unwrap().page, 2);
+            assert!(reader.agent.back.is_none() && reader.cited.is_none());
+
+            reader.share_all(cx);
+            reader.cite(Some(outline.clone()), 1, Vec::new(), window, cx);
+            let index = reader.tabs.active;
+            reader.close_tab_now(index, window, cx);
+            assert!(reader.tabs.entries.iter().all(|tab| tab.path != outline));
+            reader.cite(Some(outline.clone()), 2, Vec::new(), window, cx);
+            let tab = reader.tabs.current().unwrap();
+            assert_eq!(tab.path, outline);
+            assert!(
+                reader
+                    .cited
+                    .as_ref()
+                    .is_some_and(|cited| !cited.shown && cited.page == 1)
+            );
+            assert!(!reader.is_shared(reader.tabs.active));
+            assert_eq!(reader.shared_tabs().len(), 1);
         })
     });
 }

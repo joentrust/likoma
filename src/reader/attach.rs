@@ -1,6 +1,6 @@
 use super::{Reader, markup::MAX_UNSAVED_MARKUPS};
 use crate::agent::conversation::{Choice, ChoiceKind};
-use crate::bridge::{Call, Reply, Request, SelectionInfo, TabInfo};
+use crate::bridge::{Call, Mark, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
     markup::{Edit, Markup, MarkupKind, PageMarks},
     text::TextRect,
@@ -72,31 +72,81 @@ impl Reader {
             .is_some_and(|granted| granted.elapsed() < GRANT_WINDOW)
     }
 
+    fn check_marks(&self, marks: &[Mark]) -> Result<Vec<usize>, Reply> {
+        if marks.is_empty() {
+            return Err(refuse("There is nothing to highlight."));
+        }
+        marks
+            .iter()
+            .map(|mark| {
+                let index = self.tab_for(Some(&mark.path))?;
+                self.check_highlight(index, mark.page)?;
+                Ok(index)
+            })
+            .collect()
+    }
+
     pub(super) fn receive_highlight(&mut self, call: Call, cx: &mut Context<Self>) {
-        let Request::Highlight {
-            page, quote, path, ..
-        } = &call.request
-        else {
+        let Request::Highlight { marks } = &call.request else {
             return;
         };
-        let checked = self
-            .tab_for(Some(path))
-            .and_then(|index| self.check_highlight(index, *page).map(|()| index));
-        let index = match checked {
-            Ok(index) => index,
+        let indices = match self.check_marks(marks) {
+            Ok(indices) => indices,
             Err(reply) => return call.answer(reply),
         };
         if self.highlight_allowed() {
             let reply = self.apply_highlight(&call.request, cx);
             return call.answer(reply);
         }
-        let title = format!(
-            "Allow {} to highlight \u{201c}{}\u{201d} on page {page} of {}? You can undo it with {} Z.",
-            self.agent.name,
-            quote.chars().take(MAX_QUOTED_CHARS).collect::<String>(),
-            self.tabs.entries[index].title(),
-            super::commands::modifier(),
-        );
+        let quoted = |quote: &str| {
+            let mut short: String = quote.chars().take(MAX_QUOTED_CHARS).collect();
+            if short.len() < quote.len() {
+                short.push_str("...");
+            }
+            short
+        };
+        let undo = format!("{} Z", super::commands::modifier());
+        let mut documents = indices.clone();
+        documents.sort_unstable();
+        documents.dedup();
+        let (title, items, allow) = if let [mark] = marks.as_slice() {
+            (
+                format!(
+                    "Allow {} to highlight \u{201c}{}\u{201d} on page {} of {}? You can undo it with {undo}.",
+                    self.agent.name,
+                    quoted(&mark.quote),
+                    mark.page,
+                    self.tabs.entries[indices[0]].title(),
+                ),
+                Vec::new(),
+                "Allow once".to_string(),
+            )
+        } else {
+            let labels = self.tab_labels();
+            let place = if let [only] = documents.as_slice() {
+                self.tabs.entries[*only].title()
+            } else {
+                format!("{} documents", documents.len())
+            };
+            (
+                format!(
+                    "Allow {} to add {} highlights in {place}? Each document can undo its own with {undo}.",
+                    self.agent.name,
+                    marks.len(),
+                ),
+                marks
+                    .iter()
+                    .zip(&indices)
+                    .map(|(mark, index)| {
+                        (
+                            labels[*index].clone(),
+                            format!("p. {} \u{201c}{}\u{201d}", mark.page, quoted(&mark.quote)),
+                        )
+                    })
+                    .collect(),
+                format!("Allow all {}", marks.len()),
+            )
+        };
         self.agent.next_approval += 1;
         let request = APPROVAL_BASE + self.agent.next_approval;
         let choice = |id: &str, name: &str, kind| Choice {
@@ -107,8 +157,9 @@ impl Reader {
         self.agent.conversation.permission(
             request,
             title,
+            items,
             vec![
-                choice(ALLOW_ONCE, "Allow once", ChoiceKind::AllowOnce),
+                choice(ALLOW_ONCE, &allow, ChoiceKind::AllowOnce),
                 choice(
                     ALLOW_ALWAYS,
                     "Always allow highlights",
@@ -177,59 +228,88 @@ impl Reader {
     }
 
     fn apply_highlight(&mut self, request: &Request, cx: &mut Context<Self>) -> Reply {
-        let Request::Highlight {
-            path,
-            page,
-            quote,
-            rects,
-        } = request
-        else {
+        let Request::Highlight { marks } = request else {
             return refuse("Not a highlight request.");
         };
-        let index = match self.tab_for(Some(path)) {
-            Ok(index) => index,
+        let indices = match self.check_marks(marks) {
+            Ok(indices) => indices,
             Err(reply) => return reply,
         };
-        if let Err(reply) = self.check_highlight(index, *page) {
-            return reply;
+        let mut placed = Vec::with_capacity(marks.len());
+        for mark in marks {
+            let rects: Vec<TextRect> = mark
+                .rects
+                .iter()
+                .filter(|rect| {
+                    rect.iter()
+                        .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                        && rect[0] < rect[2]
+                        && rect[1] < rect[3]
+                })
+                .map(|rect| TextRect {
+                    left: rect[0],
+                    top: rect[1],
+                    right: rect[2],
+                    bottom: rect[3],
+                })
+                .collect();
+            if rects.is_empty() {
+                return refuse(format!(
+                    "The passage on page {} has no position on the page. Nothing was highlighted.",
+                    mark.page
+                ));
+            }
+            placed.push(rects);
         }
-        let rects: Vec<TextRect> = rects
-            .iter()
-            .filter(|rect| {
-                rect.iter()
-                    .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                    && rect[0] < rect[2]
-                    && rect[1] < rect[3]
-            })
-            .map(|rect| TextRect {
-                left: rect[0],
-                top: rect[1],
-                right: rect[2],
-                bottom: rect[3],
-            })
-            .collect();
-        if rects.is_empty() {
-            return refuse("The passage has no position on the page.");
+        let mut done = Vec::with_capacity(marks.len());
+        for ((mark, index), rects) in marks.iter().zip(indices).zip(placed) {
+            let tab = &mut self.tabs.entries[index];
+            tab.edits.push(Edit::Markup(Markup {
+                kind: MarkupKind::Highlight,
+                color: Marker::ALL[0],
+                quote: mark.quote.clone(),
+                pages: vec![PageMarks {
+                    page: mark.page - 1,
+                    rects,
+                }],
+            }));
+            tab.undone.clear();
+            done.push(format!("page {} of {}", mark.page, tab.title()));
         }
-        let tab = &mut self.tabs.entries[index];
-        tab.edits.push(Edit::Markup(Markup {
-            kind: MarkupKind::Highlight,
-            color: Marker::ALL[0],
-            quote: quote.clone(),
-            pages: vec![PageMarks {
-                page: page - 1,
-                rects,
-            }],
-        }));
-        tab.undone.clear();
-        let title = tab.title();
+        if done.len() > 1 {
+            self.agent.conversation.notice(format!(
+                "{} highlights added: {}.",
+                done.len(),
+                done.join(", ")
+            ));
+        }
         self.schedule_autosave(cx);
         cx.notify();
         Reply::Done {
             message: format!(
-                "Highlighted on page {page} of {title}. It is an unsaved change the user can undo or save."
+                "Highlighted on {}. Each is an unsaved change the user can undo or save.",
+                done.join("; ")
             ),
         }
+    }
+
+    fn tab_info(&self, index: usize) -> TabInfo {
+        let tab = &self.tabs.entries[index];
+        TabInfo {
+            path: tab.path.to_string_lossy().into_owned(),
+            title: tab.title(),
+            page: tab.page + 1,
+            page_count: tab.count,
+            locked: tab.lock.is_some(),
+            active: index == self.tabs.active,
+        }
+    }
+
+    fn unshared(&self, index: usize) -> Reply {
+        refuse(format!(
+            "{} is open in Likoma but the user has not shared it with you. Ask them to add it to the context.",
+            self.tabs.entries[index].title()
+        ))
     }
 
     fn tab_for(&self, path: Option<&str>) -> Result<usize, Reply> {
@@ -237,13 +317,20 @@ impl Reader {
             Some(path) => {
                 let path = PathBuf::from(path);
                 let path = path.canonicalize().unwrap_or(path);
-                self.tabs
+                let index = self
+                    .tabs
                     .entries
                     .iter()
                     .position(|tab| tab.path == path)
-                    .ok_or_else(|| refuse(format!("{} is not open in Likoma.", path.display())))
+                    .ok_or_else(|| refuse(format!("{} is not open in Likoma.", path.display())))?;
+                if self.is_shared(index) {
+                    Ok(index)
+                } else {
+                    Err(self.unshared(index))
+                }
             }
             None if self.tabs.entries.is_empty() => Err(refuse("No document is open in Likoma.")),
+            None if !self.is_shared(self.tabs.active) => Err(self.unshared(self.tabs.active)),
             None => Ok(self.tabs.active),
         }
     }
@@ -256,19 +343,20 @@ impl Reader {
     ) -> Reply {
         match request {
             Request::Tab { path } => match self.tab_for(path.as_deref()) {
-                Ok(index) => {
-                    let tab = &self.tabs.entries[index];
-                    Reply::Tab(TabInfo {
-                        path: tab.path.to_string_lossy().into_owned(),
-                        title: tab.title(),
-                        page: tab.page + 1,
-                        page_count: tab.count,
-                        locked: tab.lock.is_some(),
-                    })
-                }
+                Ok(index) => Reply::Tab(self.tab_info(index)),
                 Err(reply) => reply,
             },
+            Request::Tabs => Reply::Tabs(OpenDocuments {
+                documents: self
+                    .shared_tabs()
+                    .into_iter()
+                    .map(|index| self.tab_info(index))
+                    .collect(),
+            }),
             Request::Selection => {
+                if let Err(reply) = self.tab_for(None) {
+                    return reply;
+                }
                 let Some(tab) = self.tabs.current() else {
                     return refuse("No document is open in Likoma.");
                 };

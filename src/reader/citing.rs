@@ -5,6 +5,7 @@ use crate::pdf::{
 };
 use gpui::{Context, Window};
 use std::ops::Range;
+use std::path::PathBuf;
 
 const MIN_MATCHED_WORDS: usize = 3;
 const WINDOW_LINES: usize = 3;
@@ -19,6 +20,7 @@ pub(super) struct Cited {
     pub page: usize,
     pub words: Vec<String>,
     pub rects: Option<Vec<TextRect>>,
+    pub shown: bool,
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -138,38 +140,114 @@ pub(super) fn passage(text: &PageText, wanted: &[String]) -> Vec<TextRect> {
 impl Reader {
     pub(super) fn cite(
         &mut self,
+        path: Option<PathBuf>,
         page: usize,
         words: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.current() else {
-            return;
-        };
-        if page == 0 || page > tab.count {
+        if page == 0 {
             return;
         }
+        let find = |reader: &Self, path: &PathBuf| {
+            reader.tabs.entries.iter().position(|tab| &tab.path == path)
+        };
+        let index = match path {
+            None => self.tabs.active,
+            Some(path) => match find(self, &path) {
+                Some(index) => index,
+                None => {
+                    if !path.exists() {
+                        self.notice = Some(format!("{} is no longer on disk.", path.display()));
+                        cx.notify();
+                        return;
+                    }
+                    let from = self.tabs.current().map(|tab| (tab.session, tab.page));
+                    self.open_paths(vec![path.clone()], window, cx);
+                    self.agent.back = from;
+                    match find(self, &path) {
+                        Some(index) => index,
+                        None => return,
+                    }
+                }
+            },
+        };
+        let Some(session) = self.tabs.entries.get(index).map(|tab| tab.session) else {
+            return;
+        };
+        if index != self.tabs.active {
+            self.agent.back = self.tabs.current().map(|tab| (tab.session, tab.page));
+            self.activate_tab(index, window, cx);
+        }
         self.cited = Some(Cited {
-            session: tab.session,
+            session,
             page: page - 1,
             words,
             rects: None,
+            shown: false,
         });
-        self.jump(page - 1, None, window, cx);
-        self.resolve_citation();
+        self.resolve_citation(window, cx);
         cx.notify();
     }
 
-    pub(super) fn resolve_citation(&mut self) {
-        let Some(cited) = self.cited.as_ref().filter(|cited| cited.rects.is_none()) else {
+    pub(super) fn return_from_citation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((session, page)) = self.agent.back.take() else {
             return;
         };
-        if self.tabs.current().map(|tab| tab.session) != Some(cited.session) {
+        self.cited = None;
+        if let Some(index) = self
+            .tabs
+            .entries
+            .iter()
+            .position(|tab| tab.session == session)
+        {
+            self.activate_tab(index, window, cx);
+            self.jump(page, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn resolve_citation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cited) = self.cited.as_ref() else {
+            return;
+        };
+        if cited.shown && cited.rects.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.current() else {
+            self.cited = None;
+            return;
+        };
+        if tab.session != cited.session {
             self.cited = None;
             return;
         }
-        let rects = match self.page_text(cited.page) {
-            Some(Ok(text)) => passage(text, &cited.words),
+        if !cited.shown {
+            if tab.count == 0 {
+                return;
+            }
+            let page = cited.page;
+            if page >= tab.count {
+                self.cited = None;
+                return;
+            }
+            if let Some(cited) = self.cited.as_mut() {
+                cited.shown = true;
+            }
+            self.jump(page, None, window, cx);
+        }
+        let Some(page) = self.cited.as_ref().map(|cited| cited.page) else {
+            return;
+        };
+        let rects = match self.page_text(page) {
+            Some(Ok(text)) => passage(
+                text,
+                &self
+                    .cited
+                    .as_ref()
+                    .map(|cited| cited.words.clone())
+                    .unwrap_or_default(),
+            ),
             Some(Err(_)) => Vec::new(),
             None => return,
         };

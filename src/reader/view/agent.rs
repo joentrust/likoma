@@ -1,11 +1,14 @@
 use super::{super::Reader, AGENT_WIDTH, floating::field};
 use crate::agent::{
     catalog::Availability,
-    conversation::{Block, ChoiceKind, Entry, PlanStep, Status, ToolRow, blocks, page_references},
+    conversation::{
+        Block, ChoiceKind, Entry, PlanStep, Source, Status, ToolRow, blocks, citations,
+    },
 };
 use crate::reader::{agent::Connection, chrome::Input, citing::cited_words};
 use crate::ui::{
-    kit::{RADIUS, clickable, dot, label},
+    icon::Icon,
+    kit::{RADIUS, clickable, dot, icon, label},
     theme::Theme,
 };
 use gpui::{
@@ -226,6 +229,22 @@ impl Reader {
                     this.ask_agent(None, cx)
                 })),
             );
+            let open = self.tabs.entries.len();
+            if open > 1 {
+                column = column.child(
+                    quiet(
+                        "agent-suggest-compare",
+                        &format!("Compare the {open} open documents"),
+                        theme.accent_strong,
+                        &theme,
+                    )
+                    .ml(px(-10.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent.choosing = false;
+                        this.compare_documents(cx)
+                    })),
+                );
+            }
             column = column.child(if self.has_selection() {
                 quiet(
                     "agent-suggest-explain",
@@ -272,7 +291,7 @@ impl Reader {
             .into_iter()
             .enumerate()
             .map(|(index, entry)| match entry {
-                Entry::User { text, context } => div()
+                Entry::User { text, context, .. } => div()
                     .flex()
                     .justify_end()
                     .child(
@@ -294,7 +313,9 @@ impl Reader {
                     )
                     .into_any_element(),
                 Entry::Plan(steps) => plan(&theme, &steps),
-                Entry::Tools(rows) => tools(&theme, &rows),
+                Entry::Tools(rows) => {
+                    tools(&theme, &rows, self.agent.conversation.sources_at(index))
+                }
                 Entry::Answer(text) => {
                     let answer = self.answer(index, &text, cx);
                     let actions = (Some(index) == last_answer && !working).then(|| {
@@ -314,6 +335,7 @@ impl Reader {
                 Entry::Permission {
                     request,
                     title,
+                    items,
                     choices,
                     chosen,
                 } => {
@@ -329,7 +351,37 @@ impl Reader {
                         } else {
                             theme.warn
                         })
-                        .child(div().text_color(theme.ink).child(title));
+                        .child(div().text_color(theme.ink).child(title))
+                        .when(!items.is_empty(), |ask| {
+                            ask.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .text_size(px(12.0))
+                                    .children(items.into_iter().map(|(document, detail)| {
+                                        div()
+                                            .flex()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .w(px(110.0))
+                                                    .flex_none()
+                                                    .truncate()
+                                                    .text_color(theme.ink)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(document),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(theme.muted)
+                                                    .child(detail),
+                                            )
+                                    })),
+                            )
+                        });
                     ask = match chosen {
                         Some(chosen) => ask.child(
                             div()
@@ -389,6 +441,8 @@ impl Reader {
     fn answer(&self, index: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.chrome.theme;
         let reader = cx.entity().downgrade();
+        let sources: Vec<Source> = self.agent.conversation.sources_at(index).to_vec();
+        let labels: Vec<String> = sources.iter().map(|source| source.label.clone()).collect();
         let parts = blocks(text)
             .into_iter()
             .enumerate()
@@ -401,26 +455,49 @@ impl Reader {
                 if heading {
                     return label(&theme, content).mt(px(6.0)).into_any_element();
                 }
-                let references = page_references(&content);
-                let ranges: Vec<_> = references.iter().map(|(range, _)| range.clone()).collect();
-                let pages: Vec<_> = references.iter().map(|(_, page)| *page).collect();
+                let found = citations(&content, &labels);
+                let ranges: Vec<_> = found.iter().map(|cite| cite.range.clone()).collect();
+                let targets: Vec<_> = found
+                    .iter()
+                    .map(|cite| {
+                        let source = cite.source.or((!sources.is_empty()).then_some(0));
+                        (
+                            source
+                                .and_then(|source| sources.get(source))
+                                .map(|source| source.path.clone()),
+                            cite.page,
+                        )
+                    })
+                    .collect();
+                let mut styles = Vec::with_capacity(found.len() * 2);
+                for cite in &found {
+                    let link = HighlightStyle {
+                        color: Some(theme.accent_strong),
+                        ..Default::default()
+                    };
+                    match &cite.label {
+                        Some(label) => {
+                            styles.push((
+                                label.clone(),
+                                HighlightStyle {
+                                    font_weight: Some(FontWeight::SEMIBOLD),
+                                    ..link
+                                },
+                            ));
+                            styles.push((label.end..cite.range.end, link));
+                        }
+                        None => styles.push((cite.range.clone(), link)),
+                    }
+                }
                 let cited_text = content.clone();
-                let styled = StyledText::new(content).with_highlights(ranges.iter().map(|range| {
-                    (
-                        range.clone(),
-                        HighlightStyle {
-                            color: Some(theme.accent_strong),
-                            ..Default::default()
-                        },
-                    )
-                }));
+                let styled = StyledText::new(content).with_highlights(styles);
                 let reader = reader.clone();
                 let text = InteractiveText::new(("agent-text", index * 1000 + position), styled)
                     .on_click(ranges.clone(), move |clicked, window, cx| {
-                        if let Some(page) = pages.get(clicked).copied() {
+                        if let Some((path, page)) = targets.get(clicked).cloned() {
                             let words = cited_words(&cited_text, &ranges, clicked);
-                            let _ =
-                                reader.update(cx, |this, cx| this.cite(page, words, window, cx));
+                            let _ = reader
+                                .update(cx, |this, cx| this.cite(path, page, words, window, cx));
                         }
                     });
                 div()
@@ -447,10 +524,18 @@ impl Reader {
         let ready = self.agent.ready();
         let working = self.agent.connection == Connection::Working;
         let has_tab = self.tabs.current().is_some();
-        let context = self.tabs.current().map_or_else(
-            || "Open a PDF to ask about it".to_string(),
-            |tab| format!("Context: {}", tab.title()),
-        );
+        let shared = self.shared_tabs();
+        let context = match (self.tabs.current(), shared.len()) {
+            (None, _) => "Open a PDF to ask about it".to_string(),
+            (Some(_), count) if count > 1 => format!("{count} documents in context"),
+            (Some(tab), _) => format!("Context: {}", tab.title()),
+        };
+        let placeholder = if shared.len() > 1 {
+            "Ask about these documents"
+        } else {
+            "Ask about this document"
+        };
+        let scope = (self.tabs.entries.len() > 1).then(|| self.agent_scope(&shared, cx));
         let can_send = ready && has_tab && !self.agent.composer.text.trim().is_empty();
         let send = if working {
             primary("agent-stop", "Stop", &theme, true)
@@ -474,6 +559,7 @@ impl Reader {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .children(scope)
             .child(
                 clickable("agent-composer")
                     .min_h(px(54.0))
@@ -491,12 +577,7 @@ impl Reader {
                             cx.notify();
                         }),
                     )
-                    .child(field(
-                        &theme,
-                        &self.agent.composer,
-                        "Ask about this document",
-                        focused,
-                    )),
+                    .child(field(&theme, &self.agent.composer, placeholder, focused)),
             )
             .child(
                 div()
@@ -520,6 +601,76 @@ impl Reader {
                     .child(div().flex_1().min_w_0().truncate().child(context))
                     .child(send),
             )
+    }
+}
+
+impl Reader {
+    fn agent_scope(&self, shared: &[usize], cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.chrome.theme;
+        let labels = self.tab_labels();
+        let hover = theme.hover;
+        let chips = self.tabs.entries.iter().enumerate().map(|(index, tab)| {
+            let on = shared.contains(&index);
+            let session = tab.session;
+            let name = if index == self.tabs.active {
+                format!("{} (this tab)", labels[index])
+            } else {
+                labels[index].clone()
+            };
+            clickable(("agent-share", session))
+                .h(px(24.0))
+                .max_w(px(220.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(RADIUS))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .map(|chip| {
+                    if on {
+                        chip.bg(theme.accent_soft).text_color(theme.accent_strong)
+                    } else {
+                        chip.text_color(theme.muted)
+                            .hover(move |style| style.bg(hover))
+                    }
+                })
+                .child(
+                    icon(
+                        if on { Icon::Check } else { Icon::Plus },
+                        if on { theme.accent_strong } else { theme.muted },
+                    )
+                    .size(px(12.0))
+                    .flex_none(),
+                )
+                .child(div().min_w_0().truncate().child(name))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_shared(session, cx)))
+        });
+        let everything = shared.len() == self.tabs.entries.len();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(12.0))
+            .child(div().text_color(theme.muted).mr(px(2.0)).child("Context"))
+            .children(chips)
+            .when(!everything, |row| {
+                row.child(
+                    clickable("agent-share-all")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(RADIUS))
+                        .text_color(theme.accent_strong)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child("All open tabs")
+                        .on_click(cx.listener(|this, _, _, cx| this.share_all(cx))),
+                )
+            })
+            .into_any_element()
     }
 }
 
@@ -553,7 +704,31 @@ fn plan(theme: &Theme, steps: &[PlanStep]) -> AnyElement {
         .into_any_element()
 }
 
-fn tools(theme: &Theme, rows: &[ToolRow]) -> AnyElement {
+fn tool_detail(row: &ToolRow, sources: &[Source]) -> String {
+    let source = (sources.len() > 1)
+        .then(|| {
+            let path = row.path.as_deref()?;
+            sources
+                .iter()
+                .find(|source| source.path.as_os_str() == std::ffi::OsStr::new(path))
+        })
+        .flatten();
+    match source {
+        None => row.detail.clone(),
+        Some(source) if row.detail.is_empty() => source.label.clone(),
+        Some(source) => {
+            let mut detail = row.detail.chars();
+            let first: String = detail
+                .next()
+                .into_iter()
+                .flat_map(char::to_lowercase)
+                .collect();
+            format!("{}, {first}{}", source.label, detail.as_str())
+        }
+    }
+}
+
+fn tools(theme: &Theme, rows: &[ToolRow], sources: &[Source]) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -583,13 +758,16 @@ fn tools(theme: &Theme, rows: &[ToolRow]) -> AnyElement {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(row.title.clone()),
                         )
-                        .when(!row.detail.is_empty(), |cell| {
-                            cell.child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.muted)
-                                    .child(row.detail.clone()),
-                            )
+                        .map(|cell| {
+                            let detail = tool_detail(row, sources);
+                            cell.when(!detail.is_empty(), |cell| {
+                                cell.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.muted)
+                                        .child(detail),
+                                )
+                            })
                         }),
                 )
                 .child(
