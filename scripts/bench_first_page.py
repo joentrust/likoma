@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from create_sample import PAGES, create_pdf  # noqa: E402
 
-MARKER = "first_page_painted_ms="
+FIRST_PAGE = "first_page_painted"
+FIRST_FRAME = "first_frame_presented"
+OPENED = "open_to_page_painted"
 TIMEOUT_SECONDS = 60
 
 
@@ -52,12 +54,17 @@ def page_count(path):
     return int(fields["pages"])
 
 
-def launch(path, home):
-    environment = dict(os.environ, LIKOMA_BENCH="first-page", HOME=str(home), APPDATA=str(home))
+def launch(mode, path, home):
+    environment = dict(os.environ, LIKOMA_BENCH=mode, HOME=str(home), APPDATA=str(home))
+    arguments = [binary()]
+    if mode == "first-page":
+        arguments.append(path)
+    elif mode == "open":
+        environment["LIKOMA_BENCH_FILE"] = str(path)
     started = time.perf_counter()
-    process = subprocess.Popen([binary(), path], stdout=subprocess.PIPE, text=True, env=environment)
-    reported = None
+    process = subprocess.Popen(arguments, stdout=subprocess.PIPE, text=True, env=environment)
     stages = {}
+    wall = None
     peak = 0
     if os.name == "nt":
         import psutil
@@ -67,8 +74,7 @@ def launch(path, home):
         name, _, value = line.strip().partition("_ms=")
         if value:
             stages.setdefault(name, float(value))
-        if line.startswith(MARKER):
-            reported = float(line[len(MARKER):])
+        if wall is None and (FIRST_PAGE in stages or (mode == "startup" and FIRST_FRAME in stages)):
             wall = (time.perf_counter() - started) * 1000
             if os.name == "nt":
                 peak = watched.memory_info().peak_wset
@@ -78,9 +84,21 @@ def launch(path, home):
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = status
         peak = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
-    if reported is None or status != 0:
-        raise RuntimeError(f"{path.name}: no first-page report (exit status {status})")
-    return reported, wall, peak, stages
+    if wall is None or status != 0:
+        raise RuntimeError(f"{mode} {path.name if path else ''}: no report (exit status {status})")
+    return stages, wall, peak
+
+
+def measure(mode, path, runs):
+    with tempfile.TemporaryDirectory() as home:
+        launch(mode, path, Path(home))
+        return [launch(mode, path, Path(home)) for _ in range(runs)]
+
+
+def stage_medians(results):
+    stages = [run[0] for run in results]
+    names = sorted(set().union(*stages), key=lambda name: statistics.median(run.get(name, 0) for run in stages))
+    return {name: statistics.median(run[name] for run in stages if name in run) for name in names}
 
 
 def summary(values, unit, scale=1.0):
@@ -89,7 +107,7 @@ def summary(values, unit, scale=1.0):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Measure launch to first painted page and peak memory.")
+    parser = argparse.ArgumentParser(description="Measure startup, launch to first painted page, opening into a running app, and peak memory.")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()) / "likoma-bench")
     parser.add_argument("pdf", nargs="*", type=Path, help="Extra PDFs to measure")
@@ -98,24 +116,34 @@ def main():
         sys.exit("Build first: cargo build --release")
     args.work_dir.mkdir(parents=True, exist_ok=True)
     print(f"Machine: {machine()}")
-    print(f"Binary: {binary()}, {args.runs} runs after one warm-up launch per document")
+    print(f"Binary: {binary()}, {args.runs} runs after one warm-up launch per case, each with an empty Recent list")
     print()
-    print("| Document | Pages | Size | First page painted (in process) | Launch to report (wall clock) | Peak resident memory |")
+    results = measure("startup", None, args.runs)
+    print("Startup with no document:")
+    print()
+    print("| First frame presented (in process) | Launch to report (wall clock) | Peak resident memory |")
+    print("| --- | --- | --- |")
+    print(
+        f"| {summary([run[0][FIRST_FRAME] for run in results], 'ms')} | "
+        f"{summary([run[1] for run in results], 'ms')} | {summary([run[2] for run in results], 'MB', 2**20)} |"
+    )
+    breakdown = [("startup", stage_medians(results))]
+    print()
+    print("| Document | Pages | Size | Launch with file: first page painted | Open in running app: request to page painted | Peak resident memory (launch with file) |")
     print("| --- | --- | --- | --- | --- | --- |")
-    breakdown = []
     for path in documents(args.work_dir, args.pdf):
-        with tempfile.TemporaryDirectory() as home:
-            launch(path, Path(home))
-            results = [launch(path, Path(home)) for _ in range(args.runs)]
-        reported, wall, peak, stages = zip(*results)
+        cold = measure("first-page", path, args.runs)
+        warm = measure("open", path, args.runs)
         size = path.stat().st_size / 2**20
         print(
-            f"| {path.name} | {page_count(path)} | {size:.1f} MB | {summary(reported, 'ms')} | "
-            f"{summary(wall, 'ms')} | {summary(peak, 'MB', 2**20)} |",
+            f"| {path.name} | {page_count(path)} | {size:.1f} MB | "
+            f"{summary([run[0][FIRST_PAGE] for run in cold], 'ms')} | "
+            f"{summary([run[0][OPENED] for run in warm], 'ms')} | "
+            f"{summary([run[2] for run in cold], 'MB', 2**20)} |",
             flush=True,
         )
-        names = sorted(set().union(*stages), key=lambda name: statistics.median(run.get(name, 0) for run in stages))
-        breakdown.append((path.name, {name: statistics.median(run[name] for run in stages if name in run) for name in names}))
+        breakdown.append((f"{path.name}, launch with file", stage_medians(cold)))
+        breakdown.append((f"{path.name}, open in running app", stage_medians(warm)))
     print()
     print("Median milliseconds after launch at which each stage first happened:")
     print()

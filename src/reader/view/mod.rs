@@ -88,6 +88,7 @@ impl Reader {
 
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::bench::frame_rendered(window, cx, Reader::open_paths);
         self.drive_scroll_probe(window, cx);
         self.drive_zoom_probe(window, cx);
         self.serve_agent_calls(window, cx);
