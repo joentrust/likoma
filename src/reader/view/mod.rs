@@ -91,7 +91,7 @@ impl Render for Reader {
         self.drive_scroll_probe(window, cx);
         self.drive_zoom_probe(window, cx);
         self.serve_agent_calls(window, cx);
-        self.resolve_citation();
+        self.resolve_citation(window, cx);
         self.fit_presentation(window);
         self.request(window);
         let theme = self.chrome.theme;

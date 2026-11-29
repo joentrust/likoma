@@ -23,8 +23,30 @@ impl Reader {
         let has_tab = self.tabs.current().is_some();
         let tone = |active: bool| if active { Tone::Active } else { Tone::Plain };
         let hover = theme.hover;
+        let marked = self.agent.open && self.tabs.entries.len() > 1;
+        let reading = self.agent.conversation.reading();
         let tabs = self.tabs.entries.iter().enumerate().map(|(index, tab)| {
             let active = index == self.tabs.active;
+            let marker = if !marked {
+                None
+            } else if tab
+                .path
+                .to_str()
+                .is_some_and(|path| reading.contains(&path))
+            {
+                Some(dot(theme.warn, 8.0).flex_none())
+            } else if self.is_shared(index) {
+                Some(
+                    div()
+                        .size(px(8.0))
+                        .flex_none()
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_color(theme.accent),
+                )
+            } else {
+                None
+            };
             clickable(("tab", tab.session))
                 .group("tab")
                 .h(px(30.0))
@@ -49,6 +71,7 @@ impl Reader {
                 .when(tab.lock.is_some(), |item| {
                     item.child(icon(Icon::Lock, theme.faint).size(px(14.0)))
                 })
+                .children(marker)
                 .child(div().flex_1().min_w_0().truncate().child(tab.title()))
                 .child(
                     if tab.modified() {

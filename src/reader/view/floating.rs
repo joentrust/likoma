@@ -368,6 +368,45 @@ impl Reader {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.set_overlay(Overlay::ViewMenu, cx))),
             )
+            .when_some(self.citation_return(), |bar, text| {
+                let strong = theme.accent_strong;
+                bar.child(separator(&theme)).child(
+                    clickable("citation-back")
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(RADIUS))
+                        .text_size(px(12.0))
+                        .text_color(strong)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(text)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.return_from_citation(window, cx)
+                            }),
+                        ),
+                )
+            })
+    }
+
+    pub(in crate::reader) fn citation_return(&self) -> Option<String> {
+        let (session, page) = self.agent.back?;
+        if self
+            .tabs
+            .current()
+            .is_some_and(|tab| tab.session == session)
+        {
+            return None;
+        }
+        let index = self
+            .tabs
+            .entries
+            .iter()
+            .position(|tab| tab.session == session)?;
+        let label = self.tab_labels().swap_remove(index);
+        Some(format!("Back to {label}, p. {}", page + 1))
     }
 
     fn zoom_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {

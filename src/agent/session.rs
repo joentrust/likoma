@@ -1,5 +1,5 @@
 use super::conversation::{
-    Choice, ChoiceKind, PlanStep, Status, ToolRow, Update, tool_detail, tool_label,
+    Choice, ChoiceKind, PlanStep, Status, ToolRow, Update, tool_detail, tool_label, tool_path,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -134,12 +134,14 @@ fn translate(update: SessionUpdate) -> Option<Update> {
                 .as_ref()
                 .and_then(tool_detail)
                 .unwrap_or_default(),
+            path: call.raw_input.as_ref().and_then(tool_path),
             status: status(call.status),
         })),
         SessionUpdate::ToolCallUpdate(update) => Some(Update::ToolChanged {
             id: update.tool_call_id.to_string(),
             title: update.fields.title.as_deref().map(tool_label),
             detail: update.fields.raw_input.as_ref().and_then(tool_detail),
+            path: update.fields.raw_input.as_ref().and_then(tool_path),
             status: update.fields.status.map(status),
         }),
         _ => None,
@@ -444,7 +446,7 @@ mod live {
     #[test]
     fn highlights_through_the_attached_reader_with_the_first_installed_agent() {
         use crate::agent::conversation::ChoiceKind;
-        use crate::bridge::{self, Reply, Request, SelectionInfo, TabInfo};
+        use crate::bridge::{self, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 
         let path = catalog::search_path();
         let agent = catalog::detect(&path)
@@ -468,6 +470,17 @@ mod live {
                         page: 1,
                         page_count: 3,
                         locked: false,
+                        active: true,
+                    }),
+                    Request::Tabs => Reply::Tabs(OpenDocuments {
+                        documents: vec![TabInfo {
+                            path: open.clone(),
+                            title: "reading.pdf".into(),
+                            page: 1,
+                            page_count: 3,
+                            locked: false,
+                            active: true,
+                        }],
                     }),
                     Request::Selection => Reply::Selection(SelectionInfo {
                         path: Some(open.clone()),
@@ -477,8 +490,8 @@ mod live {
                     Request::GotoPage { page, .. } => Reply::Done {
                         message: format!("Showing page {page}."),
                     },
-                    Request::Highlight { page, .. } => Reply::Done {
-                        message: format!("Highlighted on page {page}."),
+                    Request::Highlight { marks } => Reply::Done {
+                        message: format!("Highlighted {} passages.", marks.len()),
                     },
                 };
                 let _ = seen.send(call.request.clone());
@@ -553,9 +566,9 @@ mod live {
         let highlight = made
             .iter()
             .find_map(|request| match request {
-                Request::Highlight {
-                    page, quote, rects, ..
-                } => Some((*page, quote.clone(), rects.len())),
+                Request::Highlight { marks } => marks
+                    .first()
+                    .map(|mark| (mark.page, mark.quote.clone(), mark.rects.len())),
                 _ => None,
             })
             .expect("the agent highlighted through the reader");

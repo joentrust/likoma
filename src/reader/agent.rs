@@ -1,16 +1,24 @@
 use super::{Reader, actions::*, chrome::Input};
 use crate::agent::{
     catalog::{self, Availability, Detected},
-    conversation::{self, Conversation, SUMMARY_REQUEST},
+    conversation::{self, COMPARE_REQUEST, Conversation, SUMMARY_REQUEST},
     session::{Event, Launch, Prompt, Session},
 };
 use crate::ui::field::{FieldKey, TextField};
 use gpui::{AppContext, ClipboardItem, Context, Keystroke, Window};
 use std::ffi::OsString;
 
+use std::path::PathBuf;
+
 const EXPLAIN_REQUEST: &str = "Explain the selected text.";
 const MAX_EXPLAINED_CHARS: usize = 4_000;
-use std::path::PathBuf;
+
+pub(super) enum Ask {
+    Summary,
+    Compare,
+    Question(String),
+    Explain(String),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Connection {
@@ -39,6 +47,8 @@ pub(super) struct AgentPanel {
     pub next_approval: u64,
     pub feed_scroll: gpui::ScrollHandle,
     pub follow: bool,
+    pub scope: Option<std::collections::BTreeSet<u64>>,
+    pub back: Option<(u64, usize)>,
     path: OsString,
     session: Option<Session>,
     epoch: u64,
@@ -63,6 +73,8 @@ impl Default for AgentPanel {
             next_approval: 0,
             feed_scroll: gpui::ScrollHandle::new(),
             follow: true,
+            scope: None,
+            back: None,
             path: OsString::new(),
             session: None,
             epoch: 0,
@@ -207,7 +219,7 @@ impl Reader {
                 let question = format!("Allow {} to use {title}?", self.agent.name);
                 self.agent
                     .conversation
-                    .permission(request, question, choices)
+                    .permission(request, question, Vec::new(), choices)
             }
             Event::TurnEnded(stop) => {
                 self.decline_waiting_calls();
@@ -239,41 +251,88 @@ impl Reader {
             selection.anchor.page.min(selection.head.page) + 1
         });
         let excerpt: String = text.chars().take(MAX_EXPLAINED_CHARS).collect();
-        let question =
-            format!("Explain this passage from page {page} in plain language:\n\n\"{excerpt}\"");
-        self.send_prompt(Some((EXPLAIN_REQUEST.to_string(), question)), cx);
+        self.send_prompt(
+            Ask::Explain(format!(
+                "Explain this passage from page {page} in plain language:\n\n\"{excerpt}\""
+            )),
+            cx,
+        );
     }
 
     pub(super) fn ask_agent(&mut self, question: Option<String>, cx: &mut Context<Self>) {
-        self.send_prompt(question.map(|question| (question.clone(), question)), cx);
+        self.send_prompt(question.map_or(Ask::Summary, Ask::Question), cx);
     }
 
-    fn send_prompt(&mut self, question: Option<(String, String)>, cx: &mut Context<Self>) {
-        let (Some(session), Some(tab)) = (self.agent.session.as_ref(), self.tabs.current()) else {
+    pub(super) fn compare_documents(&mut self, cx: &mut Context<Self>) {
+        self.share_all(cx);
+        self.send_prompt(Ask::Compare, cx);
+    }
+
+    fn send_prompt(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.current() else {
             return;
         };
-        if !self.agent.ready() {
+        if self.agent.session.is_none() || !self.agent.ready() {
             return;
         }
         let title = tab.title();
-        let (display, text, context) = match question {
-            Some((display, question)) => (
-                display,
-                conversation::question_prompt(&question, &tab.path, tab.page + 1),
-                format!("{title}, page {}", tab.page + 1),
-            ),
-            None => (
+        let (page, count, path) = (tab.page + 1, tab.count, tab.path.clone());
+        let active = self.tabs.active;
+        let shared = match ask {
+            Ask::Summary | Ask::Explain(_) => vec![active],
+            Ask::Compare | Ask::Question(_) => self.shared_tabs(),
+        };
+        let shared = if shared.is_empty() {
+            vec![active]
+        } else {
+            shared
+        };
+        let sources = self.sources(&shared);
+        let many = sources.len() > 1;
+        let names = || {
+            sources
+                .iter()
+                .map(|(source, _)| source.label.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (display, text, context) = match ask {
+            Ask::Summary => (
                 SUMMARY_REQUEST.to_string(),
-                conversation::summary_prompt(&tab.path),
-                format!("{title}, {} pages", tab.count),
+                conversation::summary_prompt(&path),
+                format!("{title}, {count} pages"),
+            ),
+            Ask::Compare => (
+                COMPARE_REQUEST.to_string(),
+                conversation::compare_prompt(&sources),
+                names(),
+            ),
+            Ask::Question(question) if many => (
+                question.clone(),
+                conversation::sources_prompt(&question, &sources),
+                names(),
+            ),
+            Ask::Question(question) => (
+                question.clone(),
+                conversation::question_prompt(&question, &path, page),
+                format!("{title}, page {page}"),
+            ),
+            Ask::Explain(question) => (
+                EXPLAIN_REQUEST.to_string(),
+                conversation::question_prompt(&question, &path, page),
+                format!("{title}, page {page}"),
             ),
         };
         let prompt = Prompt {
             text,
-            file: Some((title, conversation::file_uri(&tab.path))),
+            file: (!many).then(|| (title, conversation::file_uri(&path))),
+        };
+        let Some(session) = self.agent.session.as_ref() else {
+            return;
         };
         if session.prompt(prompt) {
-            self.agent.conversation.ask(&display, &context);
+            let sources = sources.into_iter().map(|(source, _)| source).collect();
+            self.agent.conversation.ask(&display, &context, sources);
             self.agent.follow = true;
             self.agent.connection = Connection::Working;
         }

@@ -232,7 +232,10 @@ fn attached_mcp_server_acts_on_the_open_window() {
             } else {
                 match request["request"].as_str().unwrap() {
                     "tab" => {
-                        json!({"reply": "tab", "path": path_for_reader, "title": "reading.pdf", "page": 2, "page_count": 3, "locked": false})
+                        json!({"reply": "tab", "path": path_for_reader, "title": "reading.pdf", "page": 2, "page_count": 3, "locked": false, "active": true})
+                    }
+                    "tabs" => {
+                        json!({"reply": "tabs", "documents": [{"path": path_for_reader, "title": "reading.pdf", "page": 2, "page_count": 3, "locked": false, "active": true}]})
                     }
                     "selection" => {
                         json!({"reply": "selection", "path": path_for_reader, "page": 1, "text": "Begin with the page"})
@@ -241,7 +244,7 @@ fn attached_mcp_server_acts_on_the_open_window() {
                         json!({"reply": "done", "message": "Showing page 3 of reading.pdf."})
                     }
                     "highlight" => {
-                        json!({"reply": "done", "message": "Highlighted on page 1 of reading.pdf."})
+                        json!({"reply": "done", "message": "Highlighted on page 1 of reading.pdf and page 2 of reading.pdf."})
                     }
                     other => json!({"reply": "error", "message": other}),
                 }
@@ -275,6 +278,7 @@ fn attached_mcp_server_acts_on_the_open_window() {
         [
             "document_info",
             "get_open_document",
+            "get_open_documents",
             "get_outline",
             "get_selection",
             "get_text",
@@ -287,6 +291,13 @@ fn attached_mcp_server_acts_on_the_open_window() {
     let tab = session.call("get_open_document", json!({}));
     assert_eq!(tab["structuredContent"]["page"], 2);
     assert_eq!(requests.recv().unwrap()["request"], "tab");
+
+    let shared = session.call("get_open_documents", json!({}));
+    assert_eq!(
+        shared["structuredContent"]["documents"][0]["active"], true,
+        "{shared}"
+    );
+    assert_eq!(requests.recv().unwrap()["request"], "tabs");
 
     let info = session.call("document_info", json!({}));
     assert_eq!(info["structuredContent"]["page_count"], 3, "{info}");
@@ -305,15 +316,28 @@ fn attached_mcp_server_acts_on_the_open_window() {
     assert_eq!(goto["page"], 3);
     assert!(goto["path"].is_null());
 
-    let marked = session.call("highlight", json!({"page": 1, "text": "Step  Aside"}));
+    let marked = session.call(
+        "highlight",
+        json!({"passages": [
+            {"page": 1, "text": "Step  Aside"},
+            {"path": reading, "page": 2, "text": "Find your own pace"}
+        ]}),
+    );
     assert_ne!(marked["isError"], true, "{marked}");
-    assert_eq!(marked["structuredContent"]["text"], "step aside");
+    assert_eq!(
+        marked["structuredContent"]["passages"][0]["text"],
+        "step aside"
+    );
+    assert_eq!(marked["structuredContent"]["passages"][1]["page"], 2);
     assert_eq!(requests.recv().unwrap()["request"], "tab");
     let highlight = requests.recv().unwrap();
     assert_eq!(highlight["request"], "highlight");
-    assert_eq!(highlight["page"], 1);
-    assert_eq!(highlight["path"], json!(open.to_string_lossy()));
-    let rects = highlight["rects"].as_array().unwrap();
+    let marks = highlight["marks"].as_array().unwrap();
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0]["page"], 1);
+    assert_eq!(marks[0]["path"], json!(open.to_string_lossy()));
+    assert_eq!(marks[1]["path"], json!(open.to_string_lossy()));
+    let rects = marks[0]["rects"].as_array().unwrap();
     assert!(!rects.is_empty());
     for rect in rects {
         let [left, top, right, bottom] = [0, 1, 2, 3].map(|index| rect[index].as_f64().unwrap());
@@ -323,7 +347,7 @@ fn attached_mcp_server_acts_on_the_open_window() {
 
     let missing = session.call(
         "highlight",
-        json!({"page": 1, "text": "not on this page at all"}),
+        json!({"passages": [{"page": 1, "text": "not on this page at all"}]}),
     );
     assert_eq!(missing["isError"], true);
     assert!(

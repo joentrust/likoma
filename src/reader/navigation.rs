@@ -130,11 +130,13 @@ impl Reader {
             return;
         }
         self.sync_recent();
+        let label = self.tab_labels().swap_remove(index);
         let active = index == self.tabs.active;
         if active {
             self.reset_request(window);
         }
         if let Some(tab) = self.tabs.close(index) {
+            self.forget_tab(tab.session, label);
             self.worker.close(tab.session);
             for image in self.pages.remove_where(|key| key.session == tab.session) {
                 image.release(window);

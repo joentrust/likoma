@@ -15,20 +15,19 @@ const MAX_LINE: u64 = 4 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "request", rename_all = "snake_case")]
 pub(crate) enum Request {
-    Tab {
-        path: Option<String>,
-    },
+    Tab { path: Option<String> },
     Selection,
-    GotoPage {
-        path: Option<String>,
-        page: usize,
-    },
-    Highlight {
-        path: String,
-        page: usize,
-        quote: String,
-        rects: Vec<[f32; 4]>,
-    },
+    Tabs,
+    GotoPage { path: Option<String>, page: usize },
+    Highlight { marks: Vec<Mark> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub(crate) struct Mark {
+    pub path: String,
+    pub page: usize,
+    pub quote: String,
+    pub rects: Vec<[f32; 4]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, schemars::JsonSchema)]
@@ -38,6 +37,12 @@ pub(crate) struct TabInfo {
     pub page: usize,
     pub page_count: usize,
     pub locked: bool,
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, schemars::JsonSchema)]
+pub(crate) struct OpenDocuments {
+    pub documents: Vec<TabInfo>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, schemars::JsonSchema)]
@@ -51,6 +56,7 @@ pub(crate) struct SelectionInfo {
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub(crate) enum Reply {
     Tab(TabInfo),
+    Tabs(OpenDocuments),
     Selection(SelectionInfo),
     Done { message: String },
     Error { message: String },
