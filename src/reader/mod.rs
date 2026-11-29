@@ -1,7 +1,9 @@
 mod actions;
 mod agent;
+mod attach;
 mod cache;
 mod chrome;
+mod citing;
 mod column;
 mod commands;
 mod filing;
@@ -99,6 +101,7 @@ pub(crate) struct Reader {
     combine_extra: Vec<PathBuf>,
     sketch: Option<sketching::Sketch>,
     pointer: Option<gpui::Point<gpui::Pixels>>,
+    cited: Option<citing::Cited>,
 }
 
 impl Reader {
@@ -246,6 +249,7 @@ impl Reader {
             combine_extra: Vec::new(),
             sketch: None,
             pointer: None,
+            cited: None,
         };
         reader.chrome.theme_choice = preferences.theme;
         reader.chrome.layout = preferences.layout;

@@ -3,7 +3,7 @@ use crate::agent::{
     catalog::Availability,
     conversation::{Block, ChoiceKind, Entry, PlanStep, Status, ToolRow, blocks, page_references},
 };
-use crate::reader::{agent::Connection, chrome::Input};
+use crate::reader::{agent::Connection, chrome::Input, citing::cited_words};
 use crate::ui::{
     kit::{RADIUS, clickable, dot, label},
     theme::Theme,
@@ -226,11 +226,42 @@ impl Reader {
                     this.ask_agent(None, cx)
                 })),
             );
+            column = column.child(if self.has_selection() {
+                quiet(
+                    "agent-suggest-explain",
+                    "Explain the selected text",
+                    theme.accent_strong,
+                    &theme,
+                )
+                .ml(px(-10.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.agent.choosing = false;
+                    this.explain_selection(cx)
+                }))
+                .into_any_element()
+            } else {
+                div()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .ml(px(-10.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(theme.faint)
+                    .child("Explain the selected text")
+                    .into_any_element()
+            });
         }
         column.into_any_element()
     }
 
     fn agent_feed(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let follow = cx.listener(|this, _, _, cx| {
+            let scroll = &this.agent.feed_scroll;
+            let lowest = -scroll.max_offset().height;
+            this.agent.follow = scroll.offset().y <= lowest + px(8.0);
+            cx.notify();
+        });
         let theme = self.chrome.theme;
         let working = self.agent.connection == Connection::Working;
         let entries = self.agent.conversation.entries.clone();
@@ -298,11 +329,7 @@ impl Reader {
                         } else {
                             theme.warn
                         })
-                        .child(
-                            div()
-                                .text_color(theme.ink)
-                                .child(format!("Allow {} to use {title}?", self.agent.name)),
-                        );
+                        .child(div().text_color(theme.ink).child(title));
                     ask = match chosen {
                         Some(chosen) => ask.child(
                             div()
@@ -339,11 +366,16 @@ impl Reader {
                     .child(text)
                     .into_any_element(),
             });
+        if self.agent.follow {
+            self.agent.feed_scroll.scroll_to_bottom();
+        }
         div()
             .id("agent-feed")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.agent.feed_scroll)
+            .on_scroll_wheel(follow)
             .px(px(16.0))
             .pt(px(14.0))
             .pb(px(20.0))
@@ -372,6 +404,7 @@ impl Reader {
                 let references = page_references(&content);
                 let ranges: Vec<_> = references.iter().map(|(range, _)| range.clone()).collect();
                 let pages: Vec<_> = references.iter().map(|(_, page)| *page).collect();
+                let cited_text = content.clone();
                 let styled = StyledText::new(content).with_highlights(ranges.iter().map(|range| {
                     (
                         range.clone(),
@@ -383,10 +416,11 @@ impl Reader {
                 }));
                 let reader = reader.clone();
                 let text = InteractiveText::new(("agent-text", index * 1000 + position), styled)
-                    .on_click(ranges, move |clicked, window, cx| {
+                    .on_click(ranges.clone(), move |clicked, window, cx| {
                         if let Some(page) = pages.get(clicked).copied() {
+                            let words = cited_words(&cited_text, &ranges, clicked);
                             let _ =
-                                reader.update(cx, |this, cx| this.jump(page - 1, None, window, cx));
+                                reader.update(cx, |this, cx| this.cite(page, words, window, cx));
                         }
                     });
                 div()

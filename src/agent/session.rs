@@ -4,7 +4,7 @@ use super::conversation::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, McpServer, McpServerStdio,
+    CancelNotification, ContentBlock, EnvVariable, InitializeRequest, McpServer, McpServerStdio,
     NewSessionRequest, PermissionOptionKind, PlanEntryStatus, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResourceLink,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent, ToolCallStatus,
@@ -24,6 +24,7 @@ pub struct Launch {
     pub path: OsString,
     pub cwd: PathBuf,
     pub mcp: PathBuf,
+    pub attach: Option<(String, String)>,
 }
 
 pub struct Prompt {
@@ -228,9 +229,15 @@ async fn run(
                 .agent_info
                 .map(|info| info.title.unwrap_or(info.name))
                 .unwrap_or_else(|| "Agent".into());
-            let server = McpServer::Stdio(
-                McpServerStdio::new("likoma", launch.mcp.clone()).args(vec!["mcp".into()]),
-            );
+            let server = McpServer::Stdio(match &launch.attach {
+                Some((endpoint, token)) => McpServerStdio::new("likoma", launch.mcp.clone())
+                    .args(vec!["mcp".into(), "--attach".into(), endpoint.clone()])
+                    .env(vec![EnvVariable::new(
+                        crate::bridge::TOKEN_VARIABLE,
+                        token.clone(),
+                    )]),
+                None => McpServerStdio::new("likoma", launch.mcp.clone()).args(vec!["mcp".into()]),
+            });
             let session = connection
                 .send_request(NewSessionRequest::new(launch.cwd.clone()).mcp_servers(vec![server]))
                 .block_task()
@@ -310,6 +317,7 @@ mod tests {
             path,
             cwd: std::env::temp_dir(),
             mcp: PathBuf::from("/opt/reader/likoma"),
+            attach: None,
         })
         .unwrap();
         assert!(matches!(next(&events), Event::Connected(name) if name == "Fake Agent"));
@@ -341,7 +349,7 @@ mod tests {
         else {
             panic!("permission request expected")
         };
-        assert_eq!(title, "highlight");
+        assert_eq!(title, "Highlight");
         assert_eq!(choices[0].kind, ChoiceKind::AllowOnce);
         assert_eq!(choices[1].kind, ChoiceKind::RejectOnce);
         session.answer(request, Some(choices[0].id.clone()));
@@ -384,6 +392,7 @@ mod live {
             path,
             cwd: root.join("tests/fixtures"),
             mcp: root.join("target/debug/likoma"),
+            attach: None,
         })
         .unwrap();
         let mut conversation = Conversation::default();
@@ -428,6 +437,131 @@ mod live {
         for entry in &conversation.entries {
             println!("{entry:?}");
         }
+        let answer = conversation.last_answer().expect("an answer");
+        assert!(!crate::agent::conversation::page_references(answer).is_empty());
+    }
+
+    #[test]
+    fn highlights_through_the_attached_reader_with_the_first_installed_agent() {
+        use crate::agent::conversation::ChoiceKind;
+        use crate::bridge::{self, Reply, Request, SelectionInfo, TabInfo};
+
+        let path = catalog::search_path();
+        let agent = catalog::detect(&path)
+            .into_iter()
+            .find(|agent| matches!(agent.availability, Availability::Ready(_)))
+            .expect("an installed ACP agent");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let pdf = root
+            .join("tests/fixtures/reading.pdf")
+            .canonicalize()
+            .unwrap();
+        let (listener, calls) = bridge::listen().unwrap();
+        let (seen, requests) = std::sync::mpsc::channel();
+        let open = pdf.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            while let Ok(call) = calls.recv_blocking() {
+                let reply = match &call.request {
+                    Request::Tab { .. } => Reply::Tab(TabInfo {
+                        path: open.clone(),
+                        title: "reading.pdf".into(),
+                        page: 1,
+                        page_count: 3,
+                        locked: false,
+                    }),
+                    Request::Selection => Reply::Selection(SelectionInfo {
+                        path: Some(open.clone()),
+                        page: None,
+                        text: None,
+                    }),
+                    Request::GotoPage { page, .. } => Reply::Done {
+                        message: format!("Showing page {page}."),
+                    },
+                    Request::Highlight { page, .. } => Reply::Done {
+                        message: format!("Highlighted on page {page}."),
+                    },
+                };
+                let _ = seen.send(call.request.clone());
+                call.answer(reply);
+            }
+        });
+        let started = Instant::now();
+        let (session, events) = Session::start(Launch {
+            args: agent.launch_args().unwrap(),
+            path,
+            cwd: root.join("tests/fixtures"),
+            mcp: root.join("target/debug/likoma"),
+            attach: Some((listener.endpoint.clone(), listener.token.clone())),
+        })
+        .unwrap();
+        let mut conversation = Conversation::default();
+        let mut permissions = 0;
+        let deadline = started + Duration::from_secs(240);
+        loop {
+            let event = loop {
+                match events.try_recv() {
+                    Ok(event) => break event,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        assert!(Instant::now() < deadline, "the agent timed out");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            match event {
+                Event::Connected(name) => {
+                    println!(
+                        "connected to {name} after {} ms",
+                        started.elapsed().as_millis()
+                    );
+                    assert!(session.prompt(Prompt {
+                        text: "Using the likoma tools, find which page of the open document says \"step aside\", highlight exactly that phrase there with the highlight tool, and answer in one sentence citing the page as (p. N).".into(),
+                        file: Some(("reading.pdf".into(), file_uri(&pdf))),
+                    }));
+                }
+                Event::Update(update) => conversation.apply(update),
+                Event::Permission {
+                    request,
+                    title,
+                    choices,
+                } => {
+                    permissions += 1;
+                    println!("permission asked: {title}");
+                    let once = choices
+                        .iter()
+                        .find(|choice| choice.kind == ChoiceKind::AllowOnce)
+                        .map(|choice| choice.id.clone());
+                    session.answer(request, once);
+                }
+                Event::TurnEnded(stop) => {
+                    conversation.finish_turn();
+                    println!(
+                        "turn ended ({stop}) after {} ms",
+                        started.elapsed().as_millis()
+                    );
+                    break;
+                }
+                Event::Failed(message) => panic!("{message}"),
+            }
+        }
+        for entry in &conversation.entries {
+            println!("{entry:?}");
+        }
+        let made: Vec<Request> = requests.try_iter().collect();
+        println!("bridge requests: {made:?}");
+        println!("permission prompts: {permissions}");
+        let highlight = made
+            .iter()
+            .find_map(|request| match request {
+                Request::Highlight {
+                    page, quote, rects, ..
+                } => Some((*page, quote.clone(), rects.len())),
+                _ => None,
+            })
+            .expect("the agent highlighted through the reader");
+        assert_eq!(highlight.0, 1);
+        assert_eq!(highlight.1.to_lowercase(), "step aside");
+        assert!(highlight.2 > 0);
         let answer = conversation.last_answer().expect("an answer");
         assert!(!crate::agent::conversation::page_references(answer).is_empty());
     }

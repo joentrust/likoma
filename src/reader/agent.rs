@@ -7,6 +7,9 @@ use crate::agent::{
 use crate::ui::field::{FieldKey, TextField};
 use gpui::{AppContext, ClipboardItem, Context, Keystroke, Window};
 use std::ffi::OsString;
+
+const EXPLAIN_REQUEST: &str = "Explain the selected text.";
+const MAX_EXPLAINED_CHARS: usize = 4_000;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +31,14 @@ pub(super) struct AgentPanel {
     pub connection: Connection,
     pub conversation: Conversation,
     pub composer: TextField,
+    pub bridge: Option<crate::bridge::Listener>,
+    pub calls: Vec<crate::bridge::Call>,
+    pub waiting: std::collections::BTreeMap<u64, crate::bridge::Call>,
+    pub allow_highlights: bool,
+    pub granted: Option<std::time::Instant>,
+    pub next_approval: u64,
+    pub feed_scroll: gpui::ScrollHandle,
+    pub follow: bool,
     path: OsString,
     session: Option<Session>,
     epoch: u64,
@@ -44,6 +55,14 @@ impl Default for AgentPanel {
             connection: Connection::Idle,
             conversation: Conversation::default(),
             composer: TextField::default(),
+            bridge: None,
+            calls: Vec::new(),
+            waiting: std::collections::BTreeMap::new(),
+            allow_highlights: false,
+            granted: None,
+            next_approval: 0,
+            feed_scroll: gpui::ScrollHandle::new(),
+            follow: true,
             path: OsString::new(),
             session: None,
             epoch: 0,
@@ -136,11 +155,13 @@ impl Reader {
             .current()
             .and_then(|tab| tab.path.parent().map(PathBuf::from))
             .unwrap_or_else(std::env::temp_dir);
+        let attach = self.ensure_bridge(cx);
         let launch = Launch {
             args,
             path: self.agent.path.clone(),
             cwd,
             mcp,
+            attach,
         };
         match Session::start(launch) {
             Ok((session, events)) => {
@@ -182,8 +203,14 @@ impl Reader {
                 request,
                 title,
                 choices,
-            } => self.agent.conversation.permission(request, title, choices),
+            } => {
+                let question = format!("Allow {} to use {title}?", self.agent.name);
+                self.agent
+                    .conversation
+                    .permission(request, question, choices)
+            }
             Event::TurnEnded(stop) => {
+                self.decline_waiting_calls();
                 self.agent.conversation.finish_turn();
                 match stop.as_str() {
                     "EndTurn" => {}
@@ -196,6 +223,7 @@ impl Reader {
                 self.agent.connection = Connection::Ready;
             }
             Event::Failed(message) => {
+                self.decline_waiting_calls();
                 self.agent.session = None;
                 self.agent.connection = Connection::Failed(message);
             }
@@ -203,7 +231,24 @@ impl Reader {
         cx.notify();
     }
 
+    pub(super) fn explain_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(text)) = self.selected_text() else {
+            return;
+        };
+        let page = self.selection.as_ref().map_or(1, |selection| {
+            selection.anchor.page.min(selection.head.page) + 1
+        });
+        let excerpt: String = text.chars().take(MAX_EXPLAINED_CHARS).collect();
+        let question =
+            format!("Explain this passage from page {page} in plain language:\n\n\"{excerpt}\"");
+        self.send_prompt(Some((EXPLAIN_REQUEST.to_string(), question)), cx);
+    }
+
     pub(super) fn ask_agent(&mut self, question: Option<String>, cx: &mut Context<Self>) {
+        self.send_prompt(question.map(|question| (question.clone(), question)), cx);
+    }
+
+    fn send_prompt(&mut self, question: Option<(String, String)>, cx: &mut Context<Self>) {
         let (Some(session), Some(tab)) = (self.agent.session.as_ref(), self.tabs.current()) else {
             return;
         };
@@ -212,8 +257,8 @@ impl Reader {
         }
         let title = tab.title();
         let (display, text, context) = match question {
-            Some(question) => (
-                question.clone(),
+            Some((display, question)) => (
+                display,
                 conversation::question_prompt(&question, &tab.path, tab.page + 1),
                 format!("{title}, page {}", tab.page + 1),
             ),
@@ -229,6 +274,7 @@ impl Reader {
         };
         if session.prompt(prompt) {
             self.agent.conversation.ask(&display, &context);
+            self.agent.follow = true;
             self.agent.connection = Connection::Working;
         }
         cx.notify();
@@ -247,12 +293,30 @@ impl Reader {
         choice: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = &self.agent.session else {
-            return;
-        };
         let label = choice
             .as_ref()
             .map_or_else(|| "Rejected".to_string(), |(_, name)| name.clone());
+        if self.agent.waiting.contains_key(&request) {
+            self.settle_highlight(request, choice.map(|(id, _)| id), cx);
+            self.agent.conversation.choose(request, label);
+            cx.notify();
+            return;
+        }
+        let Some(session) = &self.agent.session else {
+            return;
+        };
+        if let Some((id, _)) = &choice
+            && let Some((title, kind)) = self.agent.conversation.choice(request, id)
+            && title.contains("Highlight")
+        {
+            match kind {
+                conversation::ChoiceKind::AllowAlways => self.agent.allow_highlights = true,
+                conversation::ChoiceKind::AllowOnce => {
+                    self.agent.granted = Some(std::time::Instant::now())
+                }
+                _ => {}
+            }
+        }
         session.answer(request, choice.map(|(id, _)| id));
         self.agent.conversation.choose(request, label);
         cx.notify();

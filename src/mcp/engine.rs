@@ -1,6 +1,7 @@
 use crate::pdf::{
-    bind,
-    search::Query,
+    bind, markup,
+    search::{self, Query},
+    text::{self, TextRect},
     tools::{self, DocumentInfo, Outline, SearchResults, TextRange},
 };
 use anyhow::{Context, Result};
@@ -33,6 +34,52 @@ enum Request {
         max_results: usize,
         reply: Reply<SearchResults>,
     },
+    Locate {
+        path: PathBuf,
+        page: usize,
+        quote: String,
+        reply: Reply<Located>,
+    },
+}
+
+pub(crate) struct Located {
+    pub quote: String,
+    pub rects: Vec<TextRect>,
+}
+
+fn locate(document: &PdfDocument<'_>, page: usize, quote: &str) -> Result<Located, String> {
+    let count = document.pages().len() as usize;
+    if page == 0 || page > count {
+        return Err(format!(
+            "page {page} is not in this PDF, which has {count} pages"
+        ));
+    }
+    let loaded = document
+        .pages()
+        .get((page - 1) as i32)
+        .map_err(|error| format!("page {page} could not be read: {error}"))?;
+    let extracted = text::extract(&loaded, || true)
+        .map_err(|error| format!("page {page} has no usable text: {error:#}"))?;
+    let characters: Vec<char> = extracted.glyphs.iter().map(|glyph| glyph.value).collect();
+    let query = Query {
+        text: quote.trim().to_string(),
+        match_case: false,
+        whole_word: false,
+    };
+    let hit = search::find(&characters, &query, 1)
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("\"{}\" was not found on page {page}", query.text))?;
+    let rects = markup::lines(&extracted.glyphs[hit.glyphs.clone()]);
+    if rects.is_empty() {
+        return Err(format!(
+            "the text on page {page} has no position to highlight"
+        ));
+    }
+    Ok(Located {
+        quote: hit.matched,
+        rects,
+    })
 }
 
 #[derive(Clone)]
@@ -147,6 +194,16 @@ fn run(engine: Pdfium, requests: mpsc::Receiver<Request>) {
                 });
                 let _ = reply.send(result);
             }
+            Request::Locate {
+                path,
+                page,
+                quote,
+                reply,
+            } => {
+                let result =
+                    document(&engine, &mut cache, &path).and_then(|doc| locate(doc, page, &quote));
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -190,6 +247,21 @@ impl Engine {
             path,
             from_page,
             max_chars,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn locate(
+        &self,
+        path: PathBuf,
+        page: usize,
+        quote: String,
+    ) -> Result<Located, String> {
+        self.call(|reply| Request::Locate {
+            path,
+            page,
+            quote,
             reply,
         })
         .await

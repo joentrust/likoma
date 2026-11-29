@@ -180,6 +180,8 @@ impl Reader {
         } else if self.chrome.inspector.is_some() {
             self.chrome.inspector = None;
             self.request(window);
+        } else if self.cited.is_some() {
+            self.cited = None;
         }
         cx.notify();
     }

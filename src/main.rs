@@ -3,6 +3,7 @@
 mod agent;
 mod app;
 mod bench;
+mod bridge;
 mod cli;
 mod mcp;
 mod pdf;
@@ -19,7 +20,7 @@ fn main() -> anyhow::Result<()> {
     match cli::parse(std::env::args_os().skip(1))? {
         Command::Open(paths) => app::run(paths),
         Command::Check(path) => pdf::inspect(&path),
-        Command::Mcp => mcp::serve(),
+        Command::Mcp(attach) => mcp::serve(attach),
         Command::Version => {
             println!("{}", cli::VERSION_LINE);
             Ok(())

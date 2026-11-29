@@ -244,6 +244,17 @@ impl Reader {
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(stamp.label)
             }))
+            .children(self.cited_rects(page).iter().map(|rect| {
+                div()
+                    .absolute()
+                    .left(px(image.width * rect.left - 3.0))
+                    .top(px(image.height * rect.top - 3.0))
+                    .w(px(image.width * (rect.right - rect.left) + 6.0))
+                    .h(px(image.height * (rect.bottom - rect.top) + 6.0))
+                    .border_2()
+                    .border_color(theme.accent)
+                    .rounded(px(2.0))
+            }))
             .children(loupe)
             .child(
                 canvas(
