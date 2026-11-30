@@ -1,4 +1,5 @@
-use gpui::App;
+use gpui::{App, Context, Window};
+use std::path::PathBuf;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -6,18 +7,65 @@ use std::sync::{
 use std::time::Instant;
 
 const VARIABLE: &str = "LIKOMA_BENCH";
+const FILE_VARIABLE: &str = "LIKOMA_BENCH_FILE";
 const FIRST_PAGE: &str = "first-page";
+const STARTUP: &str = "startup";
+const OPEN: &str = "open";
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
+static OPEN_REQUESTED: OnceLock<Instant> = OnceLock::new();
 static REPORTED: AtomicBool = AtomicBool::new(false);
+static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 
 pub fn start() {
     STARTED.get_or_init(Instant::now);
 }
 
+fn mode() -> Option<&'static str> {
+    static MODE: OnceLock<Option<String>> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var(VARIABLE).ok()).as_deref()
+}
+
 fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var(VARIABLE).is_ok_and(|value| value == FIRST_PAGE))
+    matches!(mode(), Some(FIRST_PAGE | STARTUP | OPEN))
+}
+
+fn first_frame_presented(window: &mut Window, cx: &mut App) -> Option<PathBuf> {
+    println!("first_frame_presented_ms={:.2}", elapsed_ms());
+    match mode() {
+        Some(STARTUP) => {
+            REPORTED.store(true, Ordering::SeqCst);
+            cx.defer(|cx| cx.quit());
+            None
+        }
+        Some(OPEN) => {
+            let path = std::env::var_os(FILE_VARIABLE).map(PathBuf::from);
+            if path.is_none() {
+                eprintln!("{FILE_VARIABLE} is not set");
+                cx.defer(|cx| cx.quit());
+            }
+            OPEN_REQUESTED.get_or_init(Instant::now);
+            window.refresh();
+            path
+        }
+        _ => None,
+    }
+}
+
+pub fn frame_rendered<V: 'static>(
+    window: &mut Window,
+    cx: &mut Context<V>,
+    open: impl FnOnce(&mut V, Vec<PathBuf>, &mut Window, &mut Context<V>) + 'static,
+) {
+    if !enabled() || FIRST_FRAME.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let view = cx.entity().downgrade();
+    window.on_next_frame(move |window, cx| {
+        if let Some(path) = first_frame_presented(window, cx) {
+            let _ = view.update(cx, |view, cx| open(view, vec![path], window, cx));
+        }
+    });
 }
 
 fn elapsed_ms() -> f64 {
@@ -37,6 +85,12 @@ pub fn page_painted(cx: &mut App) {
         return;
     }
     println!("first_page_painted_ms={:.2}", elapsed_ms());
+    if let Some(requested) = OPEN_REQUESTED.get() {
+        println!(
+            "open_to_page_painted_ms={:.2}",
+            requested.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     cx.defer(|cx| cx.quit());
 }
 

@@ -234,7 +234,7 @@ impl Reader {
             && self
                 .last_request
                 .as_ref()
-                .is_some_and(|(pending, _, around)| pending == &view && around == &nearby)
+                .is_some_and(|(pending, _, _)| pending == &view)
         {
             return;
         }
