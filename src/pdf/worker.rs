@@ -599,7 +599,8 @@ fn render_job<'a>(
     if count == 0 {
         bail!("This PDF has no pages to display.");
     }
-    let sizes = if job.sizes {
+    let defer_sizes = job.sizes && job.render_page;
+    let sizes = if job.sizes && !defer_sizes {
         Some(Arc::new(page_sizes(document)?))
     } else {
         None
@@ -618,6 +619,16 @@ fn render_job<'a>(
                 generation,
                 view: job.view.clone(),
                 raster,
+            })?;
+        }
+    }
+    if defer_sizes && current() {
+        let sizes = Some(Arc::new(page_sizes(document)?));
+        if current() {
+            sender.send_blocking(Event::Metadata {
+                generation,
+                count,
+                sizes,
             })?;
         }
     }
