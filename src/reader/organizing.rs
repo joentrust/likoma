@@ -56,6 +56,22 @@ impl Reader {
         }
     }
 
+    pub(super) fn move_selected(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let pages = self.selected_pages();
+        let count = self.tabs.current().map_or(0, |tab| tab.count);
+        if pages.is_empty() || count < 2 {
+            return;
+        }
+        let order = crate::pdf::pages::reordered_indices(count, &pages, delta);
+        let moved: std::collections::BTreeSet<usize> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, old)| pages.contains(old).then_some(pos))
+            .collect();
+        self.chrome.organize_selection = moved;
+        self.page_op(PageOp::Move { pages, delta }, cx);
+    }
+
     pub(super) fn delete_selected(&mut self, cx: &mut Context<Self>) {
         let pages = self.selected_pages();
         let count = self.tabs.current().map_or(0, |tab| tab.count);
@@ -255,6 +271,7 @@ impl Reader {
             Err(message) => {
                 let failed = match op {
                     PageOp::Rotate { .. } => "Pages could not be rotated",
+                    PageOp::Move { .. } => "Pages could not be reordered",
                     PageOp::Delete { .. } => "Pages could not be deleted",
                     PageOp::Insert { .. } => "Pages could not be inserted",
                     PageOp::Extract { .. } => "Pages could not be extracted",
@@ -294,7 +311,10 @@ impl Reader {
                 tab.page_changes = 0;
                 self.reload_pages(index, Some(count), window);
             }
-            PageOp::Rotate { .. } | PageOp::Delete { .. } | PageOp::Insert { .. } => {
+            PageOp::Rotate { .. }
+            | PageOp::Move { .. }
+            | PageOp::Delete { .. }
+            | PageOp::Insert { .. } => {
                 tab.page_changes += 1;
                 self.reload_pages(index, Some(count), window);
             }

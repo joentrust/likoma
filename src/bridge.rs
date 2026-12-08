@@ -15,11 +15,40 @@ const MAX_LINE: u64 = 4 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "request", rename_all = "snake_case")]
 pub(crate) enum Request {
-    Tab { path: Option<String> },
+    Tab {
+        path: Option<String>,
+    },
     Selection,
     Tabs,
-    GotoPage { path: Option<String>, page: usize },
-    Highlight { marks: Vec<Mark> },
+    Password {
+        path: String,
+    },
+    GotoPage {
+        path: Option<String>,
+        page: usize,
+    },
+    Highlight {
+        marks: Vec<Mark>,
+    },
+    AddNote {
+        notes: Vec<NoteItem>,
+    },
+    FillForm {
+        path: String,
+        fields: Vec<crate::pdf::forms::FormFieldUpdate>,
+    },
+    Redact {
+        marks: Vec<Mark>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub(crate) struct NoteItem {
+    pub path: String,
+    pub page: usize,
+    pub quote: String,
+    pub body: String,
+    pub rect: [f32; 4],
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -58,6 +87,7 @@ pub(crate) enum Reply {
     Tab(TabInfo),
     Tabs(OpenDocuments),
     Selection(SelectionInfo),
+    Password { password: Option<String> },
     Done { message: String },
     Error { message: String },
 }

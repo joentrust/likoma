@@ -41,7 +41,7 @@ Build an open-source desktop PDF reader for macOS and Windows using Rust, GPUI, 
 - Transform text geometry to match rotated pages and preserve Unicode and line breaks when copying.
 - Report file, rendering, and text extraction errors without terminating the reader.
 
-OCR, sticky notes, text boxes, saved and certificate signatures, listing or editing annotations already in a PDF, AcroForm filling, page reordering, redaction, document editing, signed installers, and Windows distribution packaging remain out of scope for this version.
+Text boxes, saved and certificate signatures, document body text editing, signed installers, and Windows distribution packaging remain out of scope for this version.
 
 ## Naming
 

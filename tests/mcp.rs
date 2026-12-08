@@ -141,7 +141,15 @@ fn mcp_server_serves_read_only_pdf_tools_over_stdio() {
     names.sort();
     assert_eq!(
         names,
-        ["document_info", "get_outline", "get_text", "search"]
+        [
+            "document_info",
+            "get_outline",
+            "get_text",
+            "list_form_fields",
+            "ocr_page",
+            "render_page_image",
+            "search"
+        ]
     );
     for tool in listed["result"]["tools"].as_array().unwrap() {
         assert_eq!(
@@ -154,6 +162,15 @@ fn mcp_server_serves_read_only_pdf_tools_over_stdio() {
     let info = session.call("document_info", json!({"path": fixture("selection.pdf")}));
     assert_eq!(info["structuredContent"]["page_count"], 3);
     assert_eq!(info["structuredContent"]["pages_without_text"], json!([3]));
+
+    let rendered = session.call(
+        "render_page_image",
+        json!({"path": fixture("selection.pdf"), "page": 3, "max_side": 512}),
+    );
+    let content = rendered["content"].as_array().unwrap();
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert!(!content[0]["data"].as_str().unwrap().is_empty());
 
     let outline = session.call("get_outline", json!({"path": fixture("outline.pdf")}));
     let entries = outline["structuredContent"]["entries"].as_array().unwrap();
@@ -243,8 +260,14 @@ fn attached_mcp_server_acts_on_the_open_window() {
                     "goto_page" => {
                         json!({"reply": "done", "message": "Showing page 3 of reading.pdf."})
                     }
+                    "password" => {
+                        json!({"reply": "password", "password": null})
+                    }
                     "highlight" => {
                         json!({"reply": "done", "message": "Highlighted on page 1 of reading.pdf and page 2 of reading.pdf."})
+                    }
+                    "add_note" => {
+                        json!({"reply": "done", "message": "Added note on page 1 of reading.pdf."})
                     }
                     other => json!({"reply": "error", "message": other}),
                 }
@@ -276,7 +299,9 @@ fn attached_mcp_server_acts_on_the_open_window() {
     assert_eq!(
         names,
         [
+            "add_note",
             "document_info",
+            "fill_form_fields",
             "get_open_document",
             "get_open_documents",
             "get_outline",
@@ -284,6 +309,10 @@ fn attached_mcp_server_acts_on_the_open_window() {
             "get_text",
             "goto_page",
             "highlight",
+            "list_form_fields",
+            "ocr_page",
+            "redact",
+            "render_page_image",
             "search"
         ]
     );
@@ -302,6 +331,18 @@ fn attached_mcp_server_acts_on_the_open_window() {
     let info = session.call("document_info", json!({}));
     assert_eq!(info["structuredContent"]["page_count"], 3, "{info}");
     assert_eq!(requests.recv().unwrap()["request"], "tab");
+    assert_eq!(requests.recv().unwrap()["request"], "password");
+
+    let added = session.call(
+        "add_note",
+        json!({"notes": [{"page": 1, "body": "Check this section."}]}),
+    );
+    assert_eq!(added["structuredContent"]["notes"][0]["page"], 1);
+    assert_eq!(requests.recv().unwrap()["request"], "tab");
+    assert_eq!(requests.recv().unwrap()["request"], "password");
+    let note_request = requests.recv().unwrap();
+    assert_eq!(note_request["request"], "add_note");
+    assert_eq!(note_request["notes"][0]["body"], "Check this section.");
 
     let selection = session.call("get_selection", json!({}));
     assert_eq!(
@@ -330,6 +371,8 @@ fn attached_mcp_server_acts_on_the_open_window() {
     );
     assert_eq!(marked["structuredContent"]["passages"][1]["page"], 2);
     assert_eq!(requests.recv().unwrap()["request"], "tab");
+    assert_eq!(requests.recv().unwrap()["request"], "password");
+    assert_eq!(requests.recv().unwrap()["request"], "password");
     let highlight = requests.recv().unwrap();
     assert_eq!(highlight["request"], "highlight");
     let marks = highlight["marks"].as_array().unwrap();

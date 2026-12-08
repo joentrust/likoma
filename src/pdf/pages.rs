@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PageOp {
     Rotate { pages: Vec<usize>, turns: u8 },
+    Move { pages: Vec<usize>, delta: isize },
     Delete { pages: Vec<usize> },
     Insert { file: PathBuf },
     Extract { pages: Vec<usize>, to: PathBuf },
@@ -50,6 +51,55 @@ pub(super) fn rotate(document: &PdfDocument<'_>, pages: &[usize], turns: u8) -> 
             .with_context(|| format!("Page {} has an unreadable rotation.", index + 1))?;
         page.set_rotation(turned(rotation, turns));
     }
+    Ok(())
+}
+
+pub(crate) fn reordered_indices(count: usize, selected: &[usize], delta: isize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    if count < 2 || delta == 0 {
+        return order;
+    }
+    let mut marked: Vec<bool> = (0..count).map(|index| selected.contains(&index)).collect();
+    if delta < 0 {
+        for index in 1..count {
+            if marked[index] && !marked[index - 1] {
+                order.swap(index - 1, index);
+                marked.swap(index - 1, index);
+            }
+        }
+    } else {
+        for index in (0..count - 1).rev() {
+            if marked[index] && !marked[index + 1] {
+                order.swap(index, index + 1);
+                marked.swap(index, index + 1);
+            }
+        }
+    }
+    order
+}
+
+pub(super) fn reorder<'a>(
+    engine: &'a Pdfium,
+    document: &mut PdfDocument<'a>,
+    pages: &[usize],
+    delta: isize,
+) -> Result<()> {
+    let pages = checked(document, pages)?;
+    let count = document.pages().len() as usize;
+    let order = reordered_indices(count, &pages, delta);
+    if order.iter().enumerate().all(|(pos, &idx)| pos == idx) {
+        return Ok(());
+    }
+    let mut rebuilt = engine
+        .create_new_pdf()
+        .context("A reordered PDF could not be created.")?;
+    for (position, index) in order.into_iter().enumerate() {
+        rebuilt
+            .pages_mut()
+            .copy_page_from_document(document, index as i32, position as i32)
+            .with_context(|| format!("Page {} could not be moved.", index + 1))?;
+    }
+    *document = rebuilt;
     Ok(())
 }
 
@@ -140,5 +190,14 @@ mod tests {
         assert!(matches!(turned(None, 3), Degrees270));
         assert!(matches!(turned(Degrees90, 3), None));
         assert!(matches!(turned(Degrees180, 4), Degrees180));
+    }
+
+    #[test]
+    fn reordered_indices_move_selected_pages_within_bounds() {
+        assert_eq!(reordered_indices(4, &[2], -1), vec![0, 2, 1, 3]);
+        assert_eq!(reordered_indices(4, &[0], -1), vec![0, 1, 2, 3]);
+        assert_eq!(reordered_indices(4, &[1], 1), vec![0, 2, 1, 3]);
+        assert_eq!(reordered_indices(4, &[3], 1), vec![0, 1, 2, 3]);
+        assert_eq!(reordered_indices(4, &[1, 2], -1), vec![1, 2, 0, 3]);
     }
 }

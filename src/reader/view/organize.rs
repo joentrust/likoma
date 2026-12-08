@@ -50,6 +50,20 @@ impl Reader {
                         .flex_1(),
                 )
                 .child(action(
+                    "move-left",
+                    Icon::ChevronLeft,
+                    Some("Move left"),
+                    Tone::Plain,
+                    |this, _, cx| this.move_selected(-1, cx),
+                ))
+                .child(action(
+                    "move-right",
+                    Icon::ChevronRight,
+                    Some("Move right"),
+                    Tone::Plain,
+                    |this, _, cx| this.move_selected(1, cx),
+                ))
+                .child(action(
                     "rotate-left",
                     Icon::RotateLeft,
                     None,

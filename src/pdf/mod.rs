@@ -1,7 +1,10 @@
 pub(crate) mod export;
+pub(crate) mod forms;
 mod library;
 pub(crate) mod markup;
+pub(crate) mod ocr;
 pub(crate) mod pages;
+pub(crate) mod redact;
 pub(crate) mod search;
 pub(crate) mod text;
 pub(crate) mod tools;
@@ -136,6 +139,14 @@ pub enum Event {
         session: u64,
         outline: std::sync::Arc<tools::Outline>,
     },
+    Annotations {
+        session: u64,
+        annotations: Vec<markup::ExistingAnnotation>,
+    },
+    FormFields {
+        session: u64,
+        fields: Vec<forms::FormFieldInfo>,
+    },
     Page {
         generation: u64,
         view: ViewKey,
@@ -168,7 +179,9 @@ impl Event {
             | Self::SearchBatch { .. }
             | Self::SearchDone { .. }
             | Self::SearchFailed { .. }
-            | Self::Outline { .. } => None,
+            | Self::Outline { .. }
+            | Self::Annotations { .. }
+            | Self::FormFields { .. } => None,
             Self::Text { generation, .. }
             | Self::Metadata { generation, .. }
             | Self::Page { generation, .. }
@@ -180,7 +193,12 @@ impl Event {
     }
 }
 
-fn render(page: &PdfPage<'_>, logical_width: f32, scale: f32, limit: i32) -> Result<Raster> {
+pub(crate) fn render(
+    page: &PdfPage<'_>,
+    logical_width: f32,
+    scale: f32,
+    limit: i32,
+) -> Result<Raster> {
     let width = page.width().value;
     let height = page.height().value;
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {

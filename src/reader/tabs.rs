@@ -1,6 +1,11 @@
 use super::column::Column;
 use super::{jumps::Jumps, outline::OutlineTree};
-use crate::pdf::{PageSizes, markup::Edit, pages::PageOp};
+use crate::pdf::{
+    PageSizes,
+    forms::FormFieldInfo,
+    markup::{Edit, ExistingAnnotation},
+    pages::PageOp,
+};
 use gpui::{Pixels, Point, ScrollHandle, UniformListScrollHandle};
 use std::rc::Rc;
 use std::{
@@ -30,6 +35,9 @@ pub(super) struct DocumentTab {
     pub failed_thumbnails: BTreeSet<usize>,
     pub error: Option<String>,
     pub lock: Option<Lock>,
+    pub unlocked_password: Option<String>,
+    pub existing_annotations: Vec<ExistingAnnotation>,
+    pub form_fields: Vec<FormFieldInfo>,
     pub sizes: Option<PageSizes>,
     pub column: Option<Rc<Column>>,
     pub follow_scroll: bool,
@@ -64,6 +72,9 @@ impl DocumentTab {
             failed_thumbnails: BTreeSet::new(),
             error: None,
             lock: None,
+            unlocked_password: None,
+            existing_annotations: Vec::new(),
+            form_fields: Vec::new(),
             sizes: None,
             column: None,
             follow_scroll: false,

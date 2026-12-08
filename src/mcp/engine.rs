@@ -1,10 +1,15 @@
 use crate::pdf::{
-    bind, markup,
+    bind,
+    forms::{self, FormFields},
+    markup,
+    ocr::{self, OcrResult},
+    render,
     search::{self, Query},
     text::{self, TextRect},
     tools::{self, DocumentInfo, Outline, SearchResults, TextRange},
 };
 use anyhow::{Context, Result};
+use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use pdfium_render::prelude::*;
 use std::{
     collections::VecDeque,
@@ -20,26 +25,120 @@ const OPEN_DOCUMENTS: usize = 4;
 type Reply<T> = oneshot::Sender<Result<T, String>>;
 
 enum Request {
-    Info(PathBuf, Reply<DocumentInfo>),
-    Outline(PathBuf, Reply<Outline>),
+    Info {
+        path: PathBuf,
+        password: Option<String>,
+        reply: Reply<DocumentInfo>,
+    },
+    Outline {
+        path: PathBuf,
+        password: Option<String>,
+        reply: Reply<Outline>,
+    },
     Text {
         path: PathBuf,
+        password: Option<String>,
         from_page: usize,
         max_chars: usize,
         reply: Reply<TextRange>,
     },
     Search {
         path: PathBuf,
+        password: Option<String>,
         query: Query,
         max_results: usize,
         reply: Reply<SearchResults>,
     },
     Locate {
         path: PathBuf,
+        password: Option<String>,
         page: usize,
         quote: String,
         reply: Reply<Located>,
     },
+    RenderPage {
+        path: PathBuf,
+        password: Option<String>,
+        page: usize,
+        max_side: u32,
+        reply: Reply<RenderedPage>,
+    },
+    FormFields {
+        path: PathBuf,
+        password: Option<String>,
+        reply: Reply<FormFields>,
+    },
+    OcrPage {
+        path: PathBuf,
+        password: Option<String>,
+        page: usize,
+        reply: Reply<OcrResult>,
+    },
+}
+
+pub(crate) struct RenderedPage {
+    pub page: usize,
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: String,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        output.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        output.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            output.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+fn render_page_png(
+    document: &PdfDocument<'_>,
+    page: usize,
+    max_side: u32,
+) -> Result<RenderedPage, String> {
+    let count = document.pages().len() as usize;
+    if page == 0 || page > count {
+        return Err(format!(
+            "page {page} is not in this PDF, which has {count} pages"
+        ));
+    }
+    let loaded = document
+        .pages()
+        .get((page - 1) as i32)
+        .map_err(|error| format!("page {page} could not be read: {error}"))?;
+    let bounded = max_side.clamp(256, 1600);
+    let raster = render(&loaded, bounded as f32, 1.0, bounded as i32)
+        .map_err(|error| format!("page {page} could not be rendered: {error:#}"))?;
+    let mut rgba = raster.bytes;
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&rgba, raster.width, raster.height, ColorType::Rgba8.into())
+        .map_err(|error| format!("page {page} could not be encoded as PNG: {error}"))?;
+    Ok(RenderedPage {
+        page,
+        width: raster.width,
+        height: raster.height,
+        png_base64: encode_base64(&png),
+    })
 }
 
 pub(crate) struct Located {
@@ -85,7 +184,7 @@ fn locate(document: &PdfDocument<'_>, page: usize, quote: &str) -> Result<Locate
 #[derive(Clone)]
 pub(crate) struct Engine(mpsc::Sender<Request>);
 
-type CacheKey = (PathBuf, Option<SystemTime>);
+type CacheKey = (PathBuf, Option<SystemTime>, bool);
 
 pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
     let trimmed = path.trim();
@@ -131,19 +230,20 @@ fn document<'a, 'b>(
     engine: &'a Pdfium,
     cache: &'b mut VecDeque<(CacheKey, PdfDocument<'a>)>,
     path: &Path,
+    password: Option<&str>,
 ) -> Result<&'b PdfDocument<'a>, String> {
     let modified = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok();
-    let key = (path.to_path_buf(), modified);
+    let key = (path.to_path_buf(), modified, password.is_some());
     if let Some(index) = cache.iter().position(|(cached, _)| *cached == key) {
         if let Some(entry) = cache.remove(index) {
             cache.push_back(entry);
         }
     } else {
-        cache.retain(|((cached, _), _)| cached != path);
+        cache.retain(|((cached, _, _), _)| cached != path);
         let loaded = engine
-            .load_pdf_from_file(path, None)
+            .load_pdf_from_file(path, password)
             .map_err(|error| describe(&error, path))?;
         cache.push_back((key, loaded));
         while cache.len() > OPEN_DOCUMENTS {
@@ -160,48 +260,96 @@ fn run(engine: Pdfium, requests: mpsc::Receiver<Request>) {
     let mut cache = VecDeque::new();
     for request in requests {
         match request {
-            Request::Info(path, reply) => {
-                let result = document(&engine, &mut cache, &path).and_then(|doc| {
-                    tools::document_info(doc).map_err(|error| format!("{error:#}"))
-                });
+            Request::Info {
+                path,
+                password,
+                reply,
+            } => {
+                let result =
+                    document(&engine, &mut cache, &path, password.as_deref()).and_then(|doc| {
+                        tools::document_info(doc).map_err(|error| format!("{error:#}"))
+                    });
                 let _ = reply.send(result);
             }
-            Request::Outline(path, reply) => {
-                let result = document(&engine, &mut cache, &path).map(tools::outline);
+            Request::Outline {
+                path,
+                password,
+                reply,
+            } => {
+                let result =
+                    document(&engine, &mut cache, &path, password.as_deref()).map(tools::outline);
                 let _ = reply.send(result);
             }
             Request::Text {
                 path,
+                password,
                 from_page,
                 max_chars,
                 reply,
             } => {
-                let result = document(&engine, &mut cache, &path).and_then(|doc| {
-                    tools::text_range(doc, from_page, max_chars)
-                        .map_err(|error| format!("{error:#}"))
-                });
+                let result =
+                    document(&engine, &mut cache, &path, password.as_deref()).and_then(|doc| {
+                        tools::text_range(doc, from_page, max_chars)
+                            .map_err(|error| format!("{error:#}"))
+                    });
                 let _ = reply.send(result);
             }
             Request::Search {
                 path,
+                password,
                 query,
                 max_results,
                 reply,
             } => {
-                let result = document(&engine, &mut cache, &path).and_then(|doc| {
-                    tools::search_document(doc, &query, max_results)
-                        .map_err(|error| format!("{error:#}"))
-                });
+                let result =
+                    document(&engine, &mut cache, &path, password.as_deref()).and_then(|doc| {
+                        tools::search_document(doc, &query, max_results)
+                            .map_err(|error| format!("{error:#}"))
+                    });
                 let _ = reply.send(result);
             }
             Request::Locate {
                 path,
+                password,
                 page,
                 quote,
                 reply,
             } => {
-                let result =
-                    document(&engine, &mut cache, &path).and_then(|doc| locate(doc, page, &quote));
+                let result = document(&engine, &mut cache, &path, password.as_deref())
+                    .and_then(|doc| locate(doc, page, &quote));
+                let _ = reply.send(result);
+            }
+            Request::RenderPage {
+                path,
+                password,
+                page,
+                max_side,
+                reply,
+            } => {
+                let result = document(&engine, &mut cache, &path, password.as_deref())
+                    .and_then(|doc| render_page_png(doc, page, max_side));
+                let _ = reply.send(result);
+            }
+            Request::FormFields {
+                path,
+                password,
+                reply,
+            } => {
+                let result = document(&engine, &mut cache, &path, password.as_deref()).map(|doc| {
+                    FormFields {
+                        fields: forms::list(doc),
+                    }
+                });
+                let _ = reply.send(result);
+            }
+            Request::OcrPage {
+                path,
+                password,
+                page,
+                reply,
+            } => {
+                let result = document(&engine, &mut cache, &path, password.as_deref())
+                    .and_then(|doc| ocr::recognize_page(doc, page).map_err(|e| format!("{e:#}")));
                 let _ = reply.send(result);
             }
         }
@@ -229,22 +377,42 @@ impl Engine {
             .map_err(|_| "the PDF tools thread stopped before replying".to_string())?
     }
 
-    pub async fn info(&self, path: PathBuf) -> Result<DocumentInfo, String> {
-        self.call(|reply| Request::Info(path, reply)).await
+    pub async fn info(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+    ) -> Result<DocumentInfo, String> {
+        self.call(|reply| Request::Info {
+            path,
+            password,
+            reply,
+        })
+        .await
     }
 
-    pub async fn outline(&self, path: PathBuf) -> Result<Outline, String> {
-        self.call(|reply| Request::Outline(path, reply)).await
+    pub async fn outline(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+    ) -> Result<Outline, String> {
+        self.call(|reply| Request::Outline {
+            path,
+            password,
+            reply,
+        })
+        .await
     }
 
     pub async fn text(
         &self,
         path: PathBuf,
+        password: Option<String>,
         from_page: usize,
         max_chars: usize,
     ) -> Result<TextRange, String> {
         self.call(|reply| Request::Text {
             path,
+            password,
             from_page,
             max_chars,
             reply,
@@ -255,11 +423,13 @@ impl Engine {
     pub async fn locate(
         &self,
         path: PathBuf,
+        password: Option<String>,
         page: usize,
         quote: String,
     ) -> Result<Located, String> {
         self.call(|reply| Request::Locate {
             path,
+            password,
             page,
             quote,
             reply,
@@ -270,13 +440,60 @@ impl Engine {
     pub async fn search(
         &self,
         path: PathBuf,
+        password: Option<String>,
         query: Query,
         max_results: usize,
     ) -> Result<SearchResults, String> {
         self.call(|reply| Request::Search {
             path,
+            password,
             query,
             max_results,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn render_page(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+        page: usize,
+        max_side: u32,
+    ) -> Result<RenderedPage, String> {
+        self.call(|reply| Request::RenderPage {
+            path,
+            password,
+            page,
+            max_side,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn form_fields(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+    ) -> Result<FormFields, String> {
+        self.call(|reply| Request::FormFields {
+            path,
+            password,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn ocr_page(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+        page: usize,
+    ) -> Result<OcrResult, String> {
+        self.call(|reply| Request::OcrPage {
+            path,
+            password,
+            page,
             reply,
         })
         .await

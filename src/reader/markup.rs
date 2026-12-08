@@ -132,6 +132,96 @@ impl Reader {
         true
     }
 
+    pub(super) fn save_agent_note(&mut self, body: String, cx: &mut Context<Self>) {
+        let body = body.trim().to_string();
+        if body.is_empty() || !self.can_edit(cx) {
+            return;
+        }
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        let page = tab.page;
+        let offset = (tab.edits.len() % 10) as f32 * 0.06;
+        let top = (0.08 + offset).min(0.90);
+        tab.edits.push(Edit::Note(markup::Note {
+            page,
+            bounds: crate::pdf::text::TextRect {
+                left: 0.91,
+                top,
+                right: 0.96,
+                bottom: (top + 0.04).min(0.98),
+            },
+            color: 0x1f6feb,
+            quote: String::new(),
+            body,
+        }));
+        tab.undone.clear();
+        self.sidebar = true;
+        self.chrome.panel = super::chrome::Panel::Notes;
+        self.schedule_autosave(cx);
+        self.show_toast(
+            Status::Info,
+            "Saved as note",
+            &format!("Added to page {} as an unsaved note.", page + 1),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn delete_existing_annotation(
+        &mut self,
+        page: usize,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        tab.edits.push(Edit::DeleteExisting { page, index });
+        tab.undone.clear();
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    pub(super) fn redact_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        let Some(selection) = self.selection.as_ref().filter(|sel| !sel.is_empty()) else {
+            return;
+        };
+        let (pages, summary) = match self.collect_marks(selection) {
+            Ok(result) => result,
+            Err(refusal) => {
+                self.show_toast(refusal.status, refusal.title, &refusal.message, cx);
+                return;
+            }
+        };
+        if let Some(tab) = self.tabs.current_mut() {
+            for mark in pages {
+                tab.edits
+                    .push(Edit::Redaction(crate::pdf::redact::Redaction {
+                        page: mark.page,
+                        quote: summary.clone(),
+                        rects: mark.rects,
+                    }));
+            }
+            tab.undone.clear();
+        }
+        self.selection = None;
+        self.schedule_autosave(cx);
+        self.show_toast(
+            Status::Warn,
+            "Marked for redaction",
+            "Save the PDF to permanently remove the redacted text and pixels.",
+            cx,
+        );
+        cx.notify();
+    }
+
     pub(super) fn mark_selection(
         &mut self,
         kind: MarkupKind,

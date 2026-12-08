@@ -14,6 +14,7 @@ impl Reader {
             return;
         };
         tab.lock = Some(Lock::Checking);
+        tab.unlocked_password = Some(self.chrome.password.text.clone());
         self.worker.unlock(
             tab.session,
             tab.path.clone(),

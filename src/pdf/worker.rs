@@ -555,6 +555,12 @@ fn organize<'a>(engine: &'a Pdfium, open: &mut Open<'a>, job: &OrganizeJob) -> R
         PageOp::Rotate { pages, turns } => {
             pages::rotate(open.edit(engine, session, &job.path)?, pages, *turns)?
         }
+        PageOp::Move { pages, delta } => pages::reorder(
+            engine,
+            open.edit(engine, session, &job.path)?,
+            pages,
+            *delta,
+        )?,
         PageOp::Delete { pages } => pages::delete(open.edit(engine, session, &job.path)?, pages)?,
         PageOp::Insert { file } => {
             pages::insert(engine, open.edit(engine, session, &job.path)?, file)?
@@ -652,6 +658,14 @@ fn render_job<'a>(
         sender.send_blocking(Event::Outline {
             session: job.view.session,
             outline: Arc::new(super::tools::outline(document)),
+        })?;
+        sender.send_blocking(Event::Annotations {
+            session: job.view.session,
+            annotations: markup::read_annotations(document),
+        })?;
+        sender.send_blocking(Event::FormFields {
+            session: job.view.session,
+            fields: super::forms::list(document),
         })?;
     }
     for view in &job.nearby {
