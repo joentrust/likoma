@@ -119,6 +119,7 @@ pub(crate) enum Edit {
     Picture(Picture),
     Note(Note),
     FormFill(super::forms::FormFieldUpdate),
+    Redaction(super::redact::Redaction),
     DeleteExisting { page: usize, index: usize },
 }
 
@@ -131,6 +132,7 @@ impl Edit {
             Self::Picture(picture) => picture.page,
             Self::Note(note) => note.page,
             Self::FormFill(_) => 0,
+            Self::Redaction(redaction) => redaction.page,
             Self::DeleteExisting { page, .. } => *page,
         }
     }
@@ -143,6 +145,7 @@ impl Edit {
             Self::Picture(_) => 0x1c3d8f,
             Self::Note(note) => note.color,
             Self::FormFill(_) => 0x1f6feb,
+            Self::Redaction(_) => 0xcf222e,
             Self::DeleteExisting { .. } => 0xcf222e,
         }
     }
@@ -159,6 +162,7 @@ impl Edit {
             Self::Picture(_) => "Signature",
             Self::Note(_) => "Note",
             Self::FormFill(_) => "Form field",
+            Self::Redaction(_) => "Redaction",
             Self::DeleteExisting { .. } => "Deleted annotation",
         }
     }
@@ -180,7 +184,10 @@ impl Edit {
             Self::Stamp(stamp) => stamp.bounds = bounds,
             Self::Picture(picture) => picture.bounds = bounds,
             Self::Note(note) => note.bounds = bounds,
-            Self::Markup(_) | Self::FormFill(_) | Self::DeleteExisting { .. } => {}
+            Self::Markup(_)
+            | Self::FormFill(_)
+            | Self::Redaction(_)
+            | Self::DeleteExisting { .. } => {}
         }
     }
 
@@ -196,6 +203,7 @@ impl Edit {
             Self::Picture(_) => "Signature image",
             Self::Note(note) => &note.body,
             Self::FormFill(update) => &update.name,
+            Self::Redaction(redaction) => &redaction.quote,
             Self::DeleteExisting { .. } => "Remove existing PDF annotation",
         }
     }
@@ -537,6 +545,7 @@ pub(crate) fn read_annotations(document: &PdfDocument<'_>) -> Vec<ExistingAnnota
 pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()> {
     let mut deletions: Vec<(usize, usize)> = Vec::new();
     let mut form_updates: Vec<super::forms::FormFieldUpdate> = Vec::new();
+    let mut redactions: Vec<super::redact::Redaction> = Vec::new();
     for edit in edits {
         let markup = match edit {
             Edit::Markup(markup) => markup,
@@ -558,6 +567,10 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
             }
             Edit::FormFill(update) => {
                 form_updates.push(update.clone());
+                continue;
+            }
+            Edit::Redaction(redaction) => {
+                redactions.push(redaction.clone());
                 continue;
             }
             Edit::DeleteExisting { page, index } => {
@@ -616,6 +629,9 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
         if let Ok(annotation) = annotations.get(index) {
             let _ = annotations.delete_annotation(annotation);
         }
+    }
+    if !redactions.is_empty() {
+        super::redact::apply(document, &redactions)?;
     }
     Ok(())
 }

@@ -75,6 +75,15 @@ impl Reader {
                     }
                     continue;
                 }
+                Edit::Redaction(redaction) => {
+                    if redaction.page == page {
+                        for rect in &redaction.rects {
+                            rects
+                                .push((*rect, gpui::Hsla::from(gpui::rgb(0xcf222e)).opacity(0.45)));
+                        }
+                    }
+                    continue;
+                }
                 Edit::FormFill(_) | Edit::DeleteExisting { .. } => continue,
             };
             let color: gpui::Hsla = gpui::rgb(markup.color).into();

@@ -2,6 +2,7 @@ use super::engine::{Engine, resolve};
 use crate::bridge::{self, Mark, NoteItem, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
     forms::{FormFieldUpdate, FormFields},
+    ocr::OcrResult,
     search::Query,
     tools::{
         DEFAULT_MAX_CHARS, DEFAULT_MAX_RESULTS, DocumentInfo, Outline, SearchResults, TextRange,
@@ -75,7 +76,7 @@ pub(crate) struct Highlighted {
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct EmptyParams {}
 
-const ATTACHED_TOOLS: [&str; 7] = [
+const ATTACHED_TOOLS: [&str; 8] = [
     "get_open_document",
     "get_open_documents",
     "get_selection",
@@ -83,7 +84,17 @@ const ATTACHED_TOOLS: [&str; 7] = [
     "highlight",
     "add_note",
     "fill_form_fields",
+    "redact",
 ];
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct OcrPageParams {
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
+    #[schemars(description = "1-based page number to run OCR on")]
+    page: usize,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(transform = RestrictFormats::default())]
@@ -465,6 +476,79 @@ impl PdfServer {
                 rendered.page, rendered.width, rendered.height
             )),
         ]))
+    }
+
+    #[tool(
+        description = "Run native OS OCR (macOS Vision / Windows OCR) on a 1-based page to extract text from scanned or image-only PDFs",
+        annotations(read_only_hint = true)
+    )]
+    async fn ocr_page(
+        &self,
+        Parameters(params): Parameters<OcrPageParams>,
+    ) -> Result<Json<OcrResult>, String> {
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
+        self.engine
+            .ocr_page(path, password, params.page)
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Mark passages for permanent redaction in shared open PDFs. Always requires explicit user confirmation; redacted text and pixels are permanently removed when the user saves",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn redact(
+        &self,
+        Parameters(params): Parameters<HighlightParams>,
+    ) -> Result<Json<Highlighted>, String> {
+        if params.passages.is_empty() {
+            return Err("passages must not be empty".into());
+        }
+        if params.passages.len() > MAX_HIGHLIGHTS {
+            return Err(format!(
+                "At most {MAX_HIGHLIGHTS} passages can be redacted at once."
+            ));
+        }
+        let mut marks = Vec::with_capacity(params.passages.len());
+        for (position, passage) in params.passages.into_iter().enumerate() {
+            if passage.text.trim().is_empty() {
+                return Err(format!("Passage {} has no text.", position + 1));
+            }
+            let path = self.target(passage.path).await?;
+            let password = self.password_for(&path).await;
+            let located = self
+                .engine
+                .locate(path.clone(), password, passage.page, passage.text)
+                .await
+                .map_err(|error| format!("Passage {}: {error}", position + 1))?;
+            marks.push(Mark {
+                path: path.to_string_lossy().into_owned(),
+                page: passage.page,
+                quote: located.quote,
+                rects: located
+                    .rects
+                    .iter()
+                    .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+                    .collect(),
+            });
+        }
+        let passages = marks
+            .iter()
+            .map(|mark| HighlightedPassage {
+                path: mark.path.clone(),
+                page: mark.page,
+                text: mark.quote.clone(),
+            })
+            .collect();
+        match self.reader(Request::Redact { marks }).await? {
+            Reply::Done { message } => Ok(Json(Highlighted { passages, message })),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
     }
 
     #[tool(

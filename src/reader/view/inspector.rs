@@ -201,6 +201,12 @@ impl Reader {
                                     cx,
                                 )
                             })),
+                    )
+                    .child(
+                        text_button("inspector-redact", "Redact", &theme, Kind::Quiet)
+                            .h(px(28.0))
+                            .text_color(theme.fail)
+                            .on_click(cx.listener(|this, _, _, cx| this.redact_selection(cx))),
                     ),
             )
             .into_any_element()

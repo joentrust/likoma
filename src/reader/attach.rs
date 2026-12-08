@@ -59,6 +59,8 @@ impl Reader {
                 self.receive_notes(call, cx);
             } else if matches!(call.request, Request::FillForm { .. }) {
                 self.receive_form_fill(call, cx);
+            } else if matches!(call.request, Request::Redact { .. }) {
+                self.receive_redaction(call, cx);
             } else {
                 let reply = self.answer_call(&call.request, window, cx);
                 call.answer(reply);
@@ -345,6 +347,104 @@ impl Reader {
         }
     }
 
+    pub(super) fn receive_redaction(&mut self, call: Call, cx: &mut Context<Self>) {
+        let Request::Redact { marks } = &call.request else {
+            return;
+        };
+        let indices = match self.check_marks(marks) {
+            Ok(indices) => indices,
+            Err(reply) => return call.answer(reply),
+        };
+        let labels = self.tab_labels();
+        let items = marks
+            .iter()
+            .zip(&indices)
+            .map(|(mark, index)| {
+                let mut short: String = mark.quote.chars().take(MAX_QUOTED_CHARS).collect();
+                if short.len() < mark.quote.len() {
+                    short.push_str("...");
+                }
+                (
+                    labels[*index].clone(),
+                    format!("p. {} \u{201c}{short}\u{201d}", mark.page),
+                )
+            })
+            .collect();
+        let title = format!(
+            "Mark {} redaction{} from {}? Saving will permanently remove the underlying text and pixels.",
+            marks.len(),
+            if marks.len() == 1 { "" } else { "s" },
+            self.agent.name,
+        );
+        self.agent.next_approval += 1;
+        let request = APPROVAL_BASE + self.agent.next_approval;
+        let choice = |id: &str, name: &str, kind| Choice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        };
+        self.agent.conversation.permission(
+            request,
+            title,
+            items,
+            vec![
+                choice(ALLOW_ONCE, "Mark redactions", ChoiceKind::AllowOnce),
+                choice(REJECT, "Reject", ChoiceKind::RejectOnce),
+            ],
+        );
+        self.agent.waiting.insert(request, call);
+        cx.notify();
+    }
+
+    fn apply_redaction(&mut self, request: &Request, cx: &mut Context<Self>) -> Reply {
+        let Request::Redact { marks } = request else {
+            return refuse("Not a redaction request.");
+        };
+        let indices = match self.check_marks(marks) {
+            Ok(indices) => indices,
+            Err(reply) => return reply,
+        };
+        let mut done = Vec::with_capacity(marks.len());
+        for (mark, index) in marks.iter().zip(indices) {
+            let rects: Vec<TextRect> = mark
+                .rects
+                .iter()
+                .filter(|rect| {
+                    rect.iter()
+                        .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                        && rect[0] < rect[2]
+                        && rect[1] < rect[3]
+                })
+                .map(|rect| TextRect {
+                    left: rect[0],
+                    top: rect[1],
+                    right: rect[2],
+                    bottom: rect[3],
+                })
+                .collect();
+            if rects.is_empty() {
+                continue;
+            }
+            let tab = &mut self.tabs.entries[index];
+            tab.edits
+                .push(Edit::Redaction(crate::pdf::redact::Redaction {
+                    page: mark.page - 1,
+                    quote: mark.quote.clone(),
+                    rects,
+                }));
+            tab.undone.clear();
+            done.push(format!("page {} of {}", mark.page, tab.title()));
+        }
+        self.schedule_autosave(cx);
+        cx.notify();
+        Reply::Done {
+            message: format!(
+                "Marked redactions on {}. Saving the PDF will permanently remove the redacted text and pixels.",
+                done.join("; ")
+            ),
+        }
+    }
+
     pub(super) fn settle_highlight(
         &mut self,
         request: u64,
@@ -363,6 +463,8 @@ impl Reader {
             (Request::AddNote { .. }, _) => refuse("The user declined this note."),
             (Request::FillForm { .. }, Some(ALLOW_ONCE)) => self.apply_form_fill(&call.request, cx),
             (Request::FillForm { .. }, _) => refuse("The user declined filling the form."),
+            (Request::Redact { .. }, Some(ALLOW_ONCE)) => self.apply_redaction(&call.request, cx),
+            (Request::Redact { .. }, _) => refuse("The user declined marking redactions."),
             (_, Some(ALLOW_ALWAYS)) => {
                 self.agent.allow_highlights = true;
                 self.apply_highlight(&call.request, cx)
@@ -638,6 +740,7 @@ impl Reader {
             Request::Highlight { .. } => self.apply_highlight(request, cx),
             Request::AddNote { .. } => self.apply_notes(request, cx),
             Request::FillForm { .. } => self.apply_form_fill(request, cx),
+            Request::Redact { .. } => self.apply_redaction(request, cx),
         }
     }
 }

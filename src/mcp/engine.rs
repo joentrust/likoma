@@ -1,7 +1,9 @@
 use crate::pdf::{
     bind,
     forms::{self, FormFields},
-    markup, render,
+    markup,
+    ocr::{self, OcrResult},
+    render,
     search::{self, Query},
     text::{self, TextRect},
     tools::{self, DocumentInfo, Outline, SearchResults, TextRange},
@@ -65,6 +67,12 @@ enum Request {
         path: PathBuf,
         password: Option<String>,
         reply: Reply<FormFields>,
+    },
+    OcrPage {
+        path: PathBuf,
+        password: Option<String>,
+        page: usize,
+        reply: Reply<OcrResult>,
     },
 }
 
@@ -334,6 +342,16 @@ fn run(engine: Pdfium, requests: mpsc::Receiver<Request>) {
                 });
                 let _ = reply.send(result);
             }
+            Request::OcrPage {
+                path,
+                password,
+                page,
+                reply,
+            } => {
+                let result = document(&engine, &mut cache, &path, password.as_deref())
+                    .and_then(|doc| ocr::recognize_page(doc, page).map_err(|e| format!("{e:#}")));
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -461,6 +479,21 @@ impl Engine {
         self.call(|reply| Request::FormFields {
             path,
             password,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn ocr_page(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+        page: usize,
+    ) -> Result<OcrResult, String> {
+        self.call(|reply| Request::OcrPage {
+            path,
+            password,
+            page,
             reply,
         })
         .await

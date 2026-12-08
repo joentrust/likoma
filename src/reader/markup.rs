@@ -186,6 +186,42 @@ impl Reader {
         cx.notify();
     }
 
+    pub(super) fn redact_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        let Some(selection) = self.selection.as_ref().filter(|sel| !sel.is_empty()) else {
+            return;
+        };
+        let (pages, summary) = match self.collect_marks(selection) {
+            Ok(result) => result,
+            Err(refusal) => {
+                self.show_toast(refusal.status, refusal.title, &refusal.message, cx);
+                return;
+            }
+        };
+        if let Some(tab) = self.tabs.current_mut() {
+            for mark in pages {
+                tab.edits
+                    .push(Edit::Redaction(crate::pdf::redact::Redaction {
+                        page: mark.page,
+                        quote: summary.clone(),
+                        rects: mark.rects,
+                    }));
+            }
+            tab.undone.clear();
+        }
+        self.selection = None;
+        self.schedule_autosave(cx);
+        self.show_toast(
+            Status::Warn,
+            "Marked for redaction",
+            "Save the PDF to permanently remove the redacted text and pixels.",
+            cx,
+        );
+        cx.notify();
+    }
+
     pub(super) fn mark_selection(
         &mut self,
         kind: MarkupKind,

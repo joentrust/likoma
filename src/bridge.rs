@@ -37,6 +37,9 @@ pub(crate) enum Request {
         path: String,
         fields: Vec<crate::pdf::forms::FormFieldUpdate>,
     },
+    Redact {
+        marks: Vec<Mark>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
