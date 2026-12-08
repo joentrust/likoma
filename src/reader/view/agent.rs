@@ -510,11 +510,30 @@ impl Reader {
                     .child(div().flex_1().min_w_0().child(text))
                     .into_any_element()
             });
+        let note_text = text.trim().to_string();
+        let show_save = !note_text.is_empty()
+            && self.tabs.current().is_some()
+            && self.agent.connection != Connection::Working;
         div()
             .flex()
             .flex_col()
             .gap(px(6.0))
             .children(parts)
+            .when(show_save, |column| {
+                column.child(
+                    div().flex().gap(px(6.0)).pt(px(2.0)).child(
+                        quiet(
+                            ("agent-save-note", index),
+                            "Save as note",
+                            theme.muted,
+                            &theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_agent_note(note_text.clone(), cx);
+                        })),
+                    ),
+                )
+            })
             .into_any_element()
     }
 

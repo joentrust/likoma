@@ -18,8 +18,19 @@ pub(crate) enum Request {
     Tab { path: Option<String> },
     Selection,
     Tabs,
+    Password { path: String },
     GotoPage { path: Option<String>, page: usize },
     Highlight { marks: Vec<Mark> },
+    AddNote { notes: Vec<NoteItem> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub(crate) struct NoteItem {
+    pub path: String,
+    pub page: usize,
+    pub quote: String,
+    pub body: String,
+    pub rect: [f32; 4],
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -58,6 +69,7 @@ pub(crate) enum Reply {
     Tab(TabInfo),
     Tabs(OpenDocuments),
     Selection(SelectionInfo),
+    Password { password: Option<String> },
     Done { message: String },
     Error { message: String },
 }

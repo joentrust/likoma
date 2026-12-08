@@ -95,11 +95,30 @@ pub(crate) struct Picture {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Note {
+    pub page: usize,
+    pub bounds: TextRect,
+    pub color: u32,
+    pub quote: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExistingAnnotation {
+    pub page: usize,
+    pub index: usize,
+    pub kind: String,
+    pub contents: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Edit {
     Markup(Markup),
     Signature(Signature),
     Stamp(Stamp),
     Picture(Picture),
+    Note(Note),
+    DeleteExisting { page: usize, index: usize },
 }
 
 impl Edit {
@@ -109,6 +128,8 @@ impl Edit {
             Self::Signature(signature) => signature.page,
             Self::Stamp(stamp) => stamp.page,
             Self::Picture(picture) => picture.page,
+            Self::Note(note) => note.page,
+            Self::DeleteExisting { page, .. } => *page,
         }
     }
 
@@ -118,6 +139,8 @@ impl Edit {
             Self::Signature(signature) => signature.color,
             Self::Stamp(stamp) => stamp.color,
             Self::Picture(_) => 0x1c3d8f,
+            Self::Note(note) => note.color,
+            Self::DeleteExisting { .. } => 0xcf222e,
         }
     }
 
@@ -131,6 +154,8 @@ impl Edit {
             },
             Self::Stamp(_) => "Stamp",
             Self::Picture(_) => "Signature",
+            Self::Note(_) => "Note",
+            Self::DeleteExisting { .. } => "Deleted annotation",
         }
     }
 
@@ -150,7 +175,8 @@ impl Edit {
             Self::Signature(signature) => signature.bounds = bounds,
             Self::Stamp(stamp) => stamp.bounds = bounds,
             Self::Picture(picture) => picture.bounds = bounds,
-            Self::Markup(_) => {}
+            Self::Note(note) => note.bounds = bounds,
+            Self::Markup(_) | Self::DeleteExisting { .. } => {}
         }
     }
 
@@ -164,6 +190,8 @@ impl Edit {
             },
             Self::Stamp(stamp) => &stamp.label,
             Self::Picture(_) => "Signature image",
+            Self::Note(note) => &note.body,
+            Self::DeleteExisting { .. } => "Remove existing PDF annotation",
         }
     }
 }
@@ -448,7 +476,61 @@ fn picture(document: &PdfDocument<'_>, picture: &Picture) -> Result<()> {
     Ok(())
 }
 
+fn note(document: &PdfDocument<'_>, item: &Note) -> Result<()> {
+    let mut page = document
+        .pages()
+        .get(item.page as i32)
+        .with_context(|| format!("Page {} is no longer in this PDF.", item.page + 1))?;
+    let geometry = Geometry::of(&page)?;
+    let frame = quad(&geometry, &item.bounds)
+        .with_context(|| format!("The note on page {} has no usable position.", item.page + 1))?;
+    let mut annotation = page.annotations_mut().create_text_annotation(&item.body)?;
+    annotation.set_bounds(PdfRect::new_from_values(
+        frame.bottom,
+        frame.left,
+        frame.top,
+        frame.right,
+    ))?;
+    annotation.set_stroke_color(PdfColor::new(
+        (item.color >> 16) as u8,
+        (item.color >> 8) as u8,
+        item.color as u8,
+        255,
+    ))?;
+    annotation.set_is_printed(true)?;
+    Ok(())
+}
+
+pub(crate) fn read_annotations(document: &PdfDocument<'_>) -> Vec<ExistingAnnotation> {
+    let mut found = Vec::new();
+    for (page_index, page) in document.pages().iter().enumerate() {
+        for (index, annotation) in page.annotations().iter().enumerate() {
+            let kind = match annotation.annotation_type() {
+                PdfPageAnnotationType::Text => "Note",
+                PdfPageAnnotationType::Highlight => "Highlight",
+                PdfPageAnnotationType::Underline => "Underline",
+                PdfPageAnnotationType::Strikeout => "Strikethrough",
+                PdfPageAnnotationType::FreeText => "Text box",
+                PdfPageAnnotationType::Stamp => "Stamp",
+                PdfPageAnnotationType::Ink => "Ink",
+                PdfPageAnnotationType::Square => "Rectangle",
+                PdfPageAnnotationType::Circle => "Circle",
+                _ => continue,
+            };
+            let contents = annotation.contents().unwrap_or_default().trim().to_string();
+            found.push(ExistingAnnotation {
+                page: page_index,
+                index,
+                kind: kind.to_string(),
+                contents,
+            });
+        }
+    }
+    found
+}
+
 pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()> {
+    let mut deletions: Vec<(usize, usize)> = Vec::new();
     for edit in edits {
         let markup = match edit {
             Edit::Markup(markup) => markup,
@@ -462,6 +544,14 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
             }
             Edit::Picture(placed) => {
                 picture(document, placed)?;
+                continue;
+            }
+            Edit::Note(placed) => {
+                note(document, placed)?;
+                continue;
+            }
+            Edit::DeleteExisting { page, index } => {
+                deletions.push((*page, *index));
                 continue;
             }
         };
@@ -500,6 +590,18 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
                     attach(annotation.attachment_points_mut(), &quads)?;
                 }
             }
+        }
+    }
+    deletions.sort_unstable();
+    deletions.dedup();
+    for (page, index) in deletions.into_iter().rev() {
+        let mut pdf_page = document
+            .pages()
+            .get(page as i32)
+            .with_context(|| format!("Page {} is no longer in this PDF.", page + 1))?;
+        let annotations = pdf_page.annotations_mut();
+        if let Ok(annotation) = annotations.get(index) {
+            let _ = annotations.delete_annotation(annotation);
         }
     }
     Ok(())

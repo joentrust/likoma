@@ -66,6 +66,16 @@ impl Reader {
                     }
                     continue;
                 }
+                Edit::Note(note) => {
+                    if note.page == page {
+                        rects.push((
+                            note.bounds,
+                            gpui::Hsla::from(gpui::rgb(note.color)).opacity(0.85),
+                        ));
+                    }
+                    continue;
+                }
+                Edit::DeleteExisting { .. } => continue,
             };
             let color: gpui::Hsla = gpui::rgb(markup.color).into();
             for rect in markup.on_page(page) {

@@ -210,7 +210,10 @@ impl Reader {
         {
             self.bookmark_list(cx)
         } else if panel == Panel::Notes
-            && self.tabs.current().is_some_and(|tab| !tab.edits.is_empty())
+            && self
+                .tabs
+                .current()
+                .is_some_and(|tab| !tab.edits.is_empty() || !tab.existing_annotations.is_empty())
         {
             self.notes(cx)
         } else {
@@ -329,6 +332,78 @@ impl Reader {
                         .child(edit.summary().to_string()),
                 )
         });
+        let deleted: std::collections::BTreeSet<(usize, usize)> = tab
+            .edits
+            .iter()
+            .filter_map(|edit| match edit {
+                crate::pdf::markup::Edit::DeleteExisting { page, index } => Some((*page, *index)),
+                _ => None,
+            })
+            .collect();
+        let existing_rows = tab
+            .existing_annotations
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !deleted.contains(&(item.page, item.index)))
+            .map(|(row_index, item)| {
+                let page = item.page;
+                let ann_index = item.index;
+                let body = if item.contents.is_empty() {
+                    format!("Existing {} in PDF", item.kind.to_lowercase())
+                } else {
+                    item.contents.clone()
+                };
+                clickable(("existing-note", row_index))
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .rounded(px(RADIUS))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.jump(page, None, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(dot(theme.warn, 8.0))
+                            .child(format!("{} (PDF)", item.kind))
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_color(theme.faint)
+                                    .child(format!("p. {}", page + 1)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.ink)
+                            .line_clamp(2)
+                            .child(body),
+                    )
+                    .child(
+                        div().flex().justify_end().child(
+                            clickable(("delete-existing", row_index))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(RADIUS))
+                                .text_size(px(11.0))
+                                .text_color(theme.fail)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_existing_annotation(page, ann_index, cx);
+                                }))
+                                .child("Delete"),
+                        ),
+                    )
+            });
         div()
             .id("notes")
             .flex_1()
@@ -340,6 +415,7 @@ impl Reader {
             .flex()
             .flex_col()
             .children(rows)
+            .children(existing_rows)
             .into_any_element()
     }
 

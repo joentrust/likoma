@@ -1,5 +1,5 @@
 use super::engine::{Engine, resolve};
-use crate::bridge::{self, Mark, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
+use crate::bridge::{self, Mark, NoteItem, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
     search::Query,
     tools::{
@@ -12,14 +12,14 @@ use rmcp::{
         router::tool::ToolRouter,
         wrapper::{Json, Parameters},
     },
-    model::{Implementation, ServerCapabilities, ServerConfig},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
 };
 use schemars::{JsonSchema, transform::RestrictFormats};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const INSTRUCTIONS: &str = "Tools for local PDF files. Pass an absolute path to a .pdf file; when this server is attached to a Likoma window, path may be omitted to use the document open there, get_open_documents lists every PDF the user shared with you, and get_open_document, get_selection, goto_page, and highlight act on that window. Pass several passages to one highlight call so the user approves them together. Page numbers are 1-based. Start with document_info and get_outline, then read text in ranges with get_text, passing next_page as from_page until it is null. Pages listed in pages_without_text have no text layer, so say they could not be read instead of skipping them.";
+const INSTRUCTIONS: &str = "Tools for local PDF files. Pass an absolute path to a .pdf file; when this server is attached to a Likoma window, path may be omitted to use the document open there, get_open_documents lists every PDF the user shared with you, and get_open_document, get_selection, goto_page, highlight, and add_note act on that window. Pass several passages to one highlight or add_note call so the user approves them together. Page numbers are 1-based. Start with document_info and get_outline, then read text in ranges with get_text, passing next_page as from_page until it is null. For pages listed in pages_without_text or pages with charts and diagrams, call render_page_image to inspect the page visually.";
 
 const PATH_DESCRIPTION: &str =
     "Absolute path to a .pdf file. When attached to Likoma, omit it to use the open document";
@@ -74,13 +74,62 @@ pub(crate) struct Highlighted {
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct EmptyParams {}
 
-const ATTACHED_TOOLS: [&str; 5] = [
+const ATTACHED_TOOLS: [&str; 6] = [
     "get_open_document",
     "get_open_documents",
     "get_selection",
     "goto_page",
     "highlight",
+    "add_note",
 ];
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct NoteEntry {
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
+    #[schemars(description = "1-based page where the note belongs")]
+    page: usize,
+    #[schemars(description = "Optional passage on the page to anchor the note to")]
+    quote: Option<String>,
+    #[schemars(description = "The note text to save on the page")]
+    body: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct AddNoteParams {
+    #[schemars(
+        description = "Notes to attach, at most 20, in one or more shared documents. The user approves them together"
+    )]
+    notes: Vec<NoteEntry>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct AddedNote {
+    path: String,
+    page: usize,
+    body: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct NotesAdded {
+    notes: Vec<AddedNote>,
+    message: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct RenderPageParams {
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
+    #[schemars(description = "1-based page number to render")]
+    page: usize,
+    #[schemars(
+        description = "Maximum pixel dimension for the longest edge, 256 to 1600 (default 1200)"
+    )]
+    max_side: Option<u32>,
+}
 
 #[derive(Clone)]
 pub(crate) struct Attach {
@@ -157,6 +206,19 @@ impl PdfServer {
             Some(path) => resolve(&path),
             None if self.attach.is_some() => resolve(&self.open_document(None).await?.path),
             None => Err("path is required".into()),
+        }
+    }
+
+    async fn password_for(&self, path: &Path) -> Option<String> {
+        self.attach.as_ref()?;
+        match self
+            .reader(Request::Password {
+                path: path.to_string_lossy().into_owned(),
+            })
+            .await
+        {
+            Ok(Reply::Password { password }) => password,
+            _ => None,
         }
     }
 }
@@ -270,9 +332,10 @@ impl PdfServer {
                 return Err(format!("Passage {} has no text.", position + 1));
             }
             let path = self.target(passage.path).await?;
+            let password = self.password_for(&path).await;
             let located = self
                 .engine
-                .locate(path.clone(), passage.page, passage.text)
+                .locate(path.clone(), password, passage.page, passage.text)
                 .await
                 .map_err(|error| format!("Passage {}: {error}", position + 1))?;
             marks.push(Mark {
@@ -301,6 +364,99 @@ impl PdfServer {
     }
 
     #[tool(
+        description = "Attach sticky notes to pages in documents shared from the attached Likoma window. Each note is added as an unsaved change the user can undo or save in its own document",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn add_note(
+        &self,
+        Parameters(params): Parameters<AddNoteParams>,
+    ) -> Result<Json<NotesAdded>, String> {
+        if params.notes.is_empty() {
+            return Err("notes must not be empty".into());
+        }
+        if params.notes.len() > MAX_HIGHLIGHTS {
+            return Err(format!(
+                "At most {MAX_HIGHLIGHTS} notes can be added at once."
+            ));
+        }
+        let mut items = Vec::with_capacity(params.notes.len());
+        for (position, entry) in params.notes.into_iter().enumerate() {
+            let body = entry.body.trim().to_string();
+            if body.is_empty() {
+                return Err(format!("Note {} has no body text.", position + 1));
+            }
+            let path = self.target(entry.path).await?;
+            let password = self.password_for(&path).await;
+            let (quote, rect) =
+                if let Some(quote) = entry.quote.filter(|text| !text.trim().is_empty()) {
+                    match self
+                        .engine
+                        .locate(path.clone(), password, entry.page, quote.clone())
+                        .await
+                    {
+                        Ok(located) => {
+                            let first = located.rects[0];
+                            let y = first.top.clamp(0.04, 0.92);
+                            (located.quote, [0.91, y, 0.96, (y + 0.04).min(0.98)])
+                        }
+                        Err(_) => (quote.trim().to_string(), [0.91, 0.08, 0.96, 0.12]),
+                    }
+                } else {
+                    (String::new(), [0.91, 0.08, 0.96, 0.12])
+                };
+            items.push(NoteItem {
+                path: path.to_string_lossy().into_owned(),
+                page: entry.page,
+                quote,
+                body,
+                rect,
+            });
+        }
+        let added = items
+            .iter()
+            .map(|item| AddedNote {
+                path: item.path.clone(),
+                page: item.page,
+                body: item.body.clone(),
+            })
+            .collect();
+        match self.reader(Request::AddNote { notes: items }).await? {
+            Reply::Done { message } => Ok(Json(NotesAdded {
+                notes: added,
+                message,
+            })),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
+    }
+
+    #[tool(
+        description = "Render a 1-based page as a PNG image so you can inspect scanned pages, charts, tables, and diagrams visually",
+        annotations(read_only_hint = true)
+    )]
+    async fn render_page_image(
+        &self,
+        Parameters(params): Parameters<RenderPageParams>,
+    ) -> Result<CallToolResult, String> {
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
+        let rendered = self
+            .engine
+            .render_page(path, password, params.page, params.max_side.unwrap_or(1200))
+            .await?;
+        Ok(CallToolResult::success(vec![
+            ContentBlock::image(rendered.png_base64, "image/png"),
+            ContentBlock::text(format!(
+                "Rendered page {} ({}x{} px).",
+                rendered.page, rendered.width, rendered.height
+            )),
+        ]))
+    }
+
+    #[tool(
         description = "Page count, metadata, and which pages have no text layer (for example scanned pages)",
         annotations(read_only_hint = true)
     )]
@@ -308,10 +464,9 @@ impl PdfServer {
         &self,
         Parameters(params): Parameters<PathParams>,
     ) -> Result<Json<DocumentInfo>, String> {
-        self.engine
-            .info(self.target(params.path).await?)
-            .await
-            .map(Json)
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
+        self.engine.info(path, password).await.map(Json)
     }
 
     #[tool(
@@ -322,10 +477,9 @@ impl PdfServer {
         &self,
         Parameters(params): Parameters<PathParams>,
     ) -> Result<Json<Outline>, String> {
-        self.engine
-            .outline(self.target(params.path).await?)
-            .await
-            .map(Json)
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
+        self.engine.outline(path, password).await.map(Json)
     }
 
     #[tool(
@@ -336,9 +490,12 @@ impl PdfServer {
         &self,
         Parameters(params): Parameters<TextParams>,
     ) -> Result<Json<TextRange>, String> {
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
         self.engine
             .text(
-                self.target(params.path).await?,
+                path,
+                password,
                 params.from_page.unwrap_or(1),
                 params.max_chars.unwrap_or(DEFAULT_MAX_CHARS),
             )
@@ -362,9 +519,12 @@ impl PdfServer {
             match_case: params.match_case.unwrap_or(false),
             whole_word: params.whole_word.unwrap_or(false),
         };
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
         self.engine
             .search(
-                self.target(params.path).await?,
+                path,
+                password,
                 query,
                 params.max_results.unwrap_or(DEFAULT_MAX_RESULTS),
             )

@@ -653,6 +653,10 @@ fn render_job<'a>(
             session: job.view.session,
             outline: Arc::new(super::tools::outline(document)),
         })?;
+        sender.send_blocking(Event::Annotations {
+            session: job.view.session,
+            annotations: markup::read_annotations(document),
+        })?;
     }
     for view in &job.nearby {
         if !current() {

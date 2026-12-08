@@ -289,6 +289,20 @@ impl Reader {
                         tab.outline = Some(outline::OutlineTree::new(outline));
                         cx.notify();
                     }
+                } else if let Event::Annotations {
+                    session,
+                    annotations,
+                } = event
+                {
+                    if let Some(tab) = self
+                        .tabs
+                        .entries
+                        .iter_mut()
+                        .find(|tab| tab.session == session)
+                    {
+                        tab.existing_annotations = annotations;
+                        cx.notify();
+                    }
                 } else if let Event::Saved { session, result } = event {
                     self.finish_save(session, result, window, cx);
                 } else if let Event::Organized { session, result } = event {
@@ -385,6 +399,7 @@ impl Reader {
             }
             Event::Locked { .. } => {
                 let wrong = tab.lock == Some(tabs::Lock::Checking);
+                tab.unlocked_password = None;
                 tab.lock = Some(if wrong {
                     tabs::Lock::Wrong
                 } else {
@@ -404,7 +419,8 @@ impl Reader {
             | Event::SearchBatch { .. }
             | Event::SearchDone { .. }
             | Event::SearchFailed { .. }
-            | Event::Outline { .. } => {}
+            | Event::Outline { .. }
+            | Event::Annotations { .. } => {}
         }
         if self.image.is_some() && self.tabs.current().is_some_and(|tab| tab.fit_page_pending) {
             self.fit_page_now(window, cx);

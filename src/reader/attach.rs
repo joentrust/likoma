@@ -1,8 +1,8 @@
 use super::{Reader, markup::MAX_UNSAVED_MARKUPS};
 use crate::agent::conversation::{Choice, ChoiceKind};
-use crate::bridge::{Call, Mark, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
+use crate::bridge::{Call, Mark, NoteItem, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
-    markup::{Edit, Markup, MarkupKind, PageMarks},
+    markup::{Edit, Markup, MarkupKind, Note, PageMarks},
     text::TextRect,
 };
 use crate::ui::theme::Marker;
@@ -55,6 +55,8 @@ impl Reader {
         for call in std::mem::take(&mut self.agent.calls) {
             if matches!(call.request, Request::Highlight { .. }) {
                 self.receive_highlight(call, cx);
+            } else if matches!(call.request, Request::AddNote { .. }) {
+                self.receive_notes(call, cx);
             } else {
                 let reply = self.answer_call(&call.request, window, cx);
                 call.answer(reply);
@@ -172,6 +174,93 @@ impl Reader {
         cx.notify();
     }
 
+    fn check_notes(&self, notes: &[NoteItem]) -> Result<Vec<usize>, Reply> {
+        if notes.is_empty() {
+            return Err(refuse("There is nothing to save as a note."));
+        }
+        notes
+            .iter()
+            .map(|note| {
+                let index = self.tab_for(Some(&note.path))?;
+                self.check_highlight(index, note.page)?;
+                Ok(index)
+            })
+            .collect()
+    }
+
+    pub(super) fn receive_notes(&mut self, call: Call, cx: &mut Context<Self>) {
+        let Request::AddNote { notes } = &call.request else {
+            return;
+        };
+        let indices = match self.check_notes(notes) {
+            Ok(indices) => indices,
+            Err(reply) => return call.answer(reply),
+        };
+        if self.agent.allow_notes {
+            let reply = self.apply_notes(&call.request, cx);
+            return call.answer(reply);
+        }
+        let short = |text: &str| {
+            let mut trimmed: String = text.chars().take(MAX_QUOTED_CHARS).collect();
+            if trimmed.len() < text.len() {
+                trimmed.push_str("...");
+            }
+            trimmed
+        };
+        let undo = format!("{} Z", super::commands::modifier());
+        let (title, items, allow) = if let [note] = notes.as_slice() {
+            (
+                format!(
+                    "Allow {} to add a note on page {} of {}? You can undo it with {undo}.",
+                    self.agent.name,
+                    note.page,
+                    self.tabs.entries[indices[0]].title(),
+                ),
+                vec![(format!("p. {}", note.page), short(&note.body))],
+                "Allow once".to_string(),
+            )
+        } else {
+            let labels = self.tab_labels();
+            (
+                format!(
+                    "Allow {} to add {} notes? Each document can undo its own with {undo}.",
+                    self.agent.name,
+                    notes.len(),
+                ),
+                notes
+                    .iter()
+                    .zip(&indices)
+                    .map(|(note, index)| {
+                        (
+                            labels[*index].clone(),
+                            format!("p. {}: {}", note.page, short(&note.body)),
+                        )
+                    })
+                    .collect(),
+                format!("Allow all {}", notes.len()),
+            )
+        };
+        self.agent.next_approval += 1;
+        let request = APPROVAL_BASE + self.agent.next_approval;
+        let choice = |id: &str, name: &str, kind| Choice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        };
+        self.agent.conversation.permission(
+            request,
+            title,
+            items,
+            vec![
+                choice(ALLOW_ONCE, &allow, ChoiceKind::AllowOnce),
+                choice(ALLOW_ALWAYS, "Always allow notes", ChoiceKind::AllowAlways),
+                choice(REJECT, "Reject", ChoiceKind::RejectOnce),
+            ],
+        );
+        self.agent.waiting.insert(request, call);
+        cx.notify();
+    }
+
     pub(super) fn settle_highlight(
         &mut self,
         request: u64,
@@ -181,13 +270,29 @@ impl Reader {
         let Some(call) = self.agent.waiting.remove(&request) else {
             return;
         };
+        let is_note = matches!(call.request, Request::AddNote { .. });
         let reply = match choice.as_deref() {
             Some(ALLOW_ALWAYS) => {
-                self.agent.allow_highlights = true;
-                self.apply_highlight(&call.request, cx)
+                if is_note {
+                    self.agent.allow_notes = true;
+                    self.apply_notes(&call.request, cx)
+                } else {
+                    self.agent.allow_highlights = true;
+                    self.apply_highlight(&call.request, cx)
+                }
             }
-            Some(ALLOW_ONCE) => self.apply_highlight(&call.request, cx),
-            _ => refuse("The user declined this highlight."),
+            Some(ALLOW_ONCE) => {
+                if is_note {
+                    self.apply_notes(&call.request, cx)
+                } else {
+                    self.apply_highlight(&call.request, cx)
+                }
+            }
+            _ => refuse(if is_note {
+                "The user declined this note."
+            } else {
+                "The user declined this highlight."
+            }),
         };
         call.answer(reply);
     }
@@ -288,6 +393,43 @@ impl Reader {
         Reply::Done {
             message: format!(
                 "Highlighted on {}. Each is an unsaved change the user can undo or save.",
+                done.join("; ")
+            ),
+        }
+    }
+
+    fn apply_notes(&mut self, request: &Request, cx: &mut Context<Self>) -> Reply {
+        let Request::AddNote { notes } = request else {
+            return refuse("Not a note request.");
+        };
+        let indices = match self.check_notes(notes) {
+            Ok(indices) => indices,
+            Err(reply) => return reply,
+        };
+        let mut done = Vec::with_capacity(notes.len());
+        for (item, index) in notes.iter().zip(indices) {
+            let tab = &mut self.tabs.entries[index];
+            let bounds = TextRect {
+                left: item.rect[0].clamp(0.0, 0.96),
+                top: item.rect[1].clamp(0.0, 0.96),
+                right: item.rect[2].clamp(0.04, 1.0),
+                bottom: item.rect[3].clamp(0.04, 1.0),
+            };
+            tab.edits.push(Edit::Note(Note {
+                page: item.page - 1,
+                bounds,
+                color: 0x1f6feb,
+                quote: item.quote.clone(),
+                body: item.body.clone(),
+            }));
+            tab.undone.clear();
+            done.push(format!("page {} of {}", item.page, tab.title()));
+        }
+        self.schedule_autosave(cx);
+        cx.notify();
+        Reply::Done {
+            message: format!(
+                "Added note on {}. Each is an unsaved change the user can undo or save.",
                 done.join("; ")
             ),
         }
@@ -405,7 +547,20 @@ impl Reader {
                     ),
                 }
             }
+            Request::Password { path } => match self.tab_for(Some(path)) {
+                Ok(index) => {
+                    let tab = &self.tabs.entries[index];
+                    let password = if tab.lock.is_none() {
+                        tab.unlocked_password.clone()
+                    } else {
+                        None
+                    };
+                    Reply::Password { password }
+                }
+                Err(reply) => reply,
+            },
             Request::Highlight { .. } => self.apply_highlight(request, cx),
+            Request::AddNote { .. } => self.apply_notes(request, cx),
         }
     }
 }
