@@ -498,15 +498,27 @@ impl Reader {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(label(&theme, "Saved"))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.faint)
-                                    .child("Saved signatures are not available yet"),
-                            ),
+                            .when(self.signing.saved.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.faint)
+                                        .child("Placed signatures are saved automatically"),
+                                )
+                            })
+                            .children(self.signing.saved.iter().enumerate().map(|(idx, item)| {
+                                let title =
+                                    item.typed.clone().unwrap_or_else(|| item.label.clone());
+                                pill(("dialog-saved-sig", idx), &title, false, &theme).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.place_saved_signature(idx, cx);
+                                    }),
+                                )
+                            })),
                     ),
             )
             .child(

@@ -38,6 +38,7 @@ impl Reader {
         let mut signatures = Vec::new();
         let mut stamps = Vec::new();
         let mut pictures = Vec::new();
+        let mut text_fills = Vec::new();
         for edit in self.tabs.current().map_or(&[][..], |tab| tab.unsaved()) {
             let markup = match edit {
                 Edit::Markup(markup) => markup,
@@ -72,6 +73,12 @@ impl Reader {
                             note.bounds,
                             gpui::Hsla::from(gpui::rgb(note.color)).opacity(0.85),
                         ));
+                    }
+                    continue;
+                }
+                Edit::TextFill(fill) => {
+                    if fill.page == page {
+                        text_fills.push(fill.clone());
                     }
                     continue;
                 }
@@ -263,6 +270,106 @@ impl Reader {
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(stamp.label)
             }))
+            .children(text_fills.into_iter().map(|fill| {
+                let color: gpui::Hsla = gpui::rgb(fill.color).into();
+                let bounds = fill.bounds;
+                let height = (image.height * (bounds.bottom - bounds.top)).max(16.0);
+                let empty = fill.text.is_empty();
+                div()
+                    .absolute()
+                    .left(px(image.width * bounds.left))
+                    .top(px(image.height * bounds.top))
+                    .min_w(px(image.width * (bounds.right - bounds.left)))
+                    .h(px(height))
+                    .px(px(2.0))
+                    .flex()
+                    .items_center()
+                    .text_color(if empty { theme.muted } else { color })
+                    .text_size(px((height * 0.68).clamp(10.0, 28.0)))
+                    .child(if empty {
+                        "Type text...".to_string()
+                    } else {
+                        fill.text
+                    })
+            }))
+            .children(
+                self.tabs
+                    .current()
+                    .map(|tab| {
+                        tab.form_fields
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, field)| {
+                                if field.page != page + 1
+                                    || field.kind != crate::pdf::forms::FormFieldKind::Checkbox
+                                {
+                                    return None;
+                                }
+                                let rect = field.bounds?;
+                                let checked = tab
+                                    .edits
+                                    .iter()
+                                    .rev()
+                                    .find_map(|edit| match edit {
+                                        Edit::FormFill(update) if update.name == field.name => {
+                                            update.checked
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or(field.checked);
+                                let name = field.name.clone();
+                                let next = !checked;
+                                let w = (image.width * (rect.right - rect.left)).max(14.0);
+                                let h = (image.height * (rect.bottom - rect.top)).max(14.0);
+                                Some(
+                                    gpui::div()
+                                        .id(("acro-check", idx))
+                                        .absolute()
+                                        .left(px(image.width * rect.left))
+                                        .top(px(image.height * rect.top))
+                                        .w(px(w))
+                                        .h(px(h))
+                                        .rounded(px(2.0))
+                                        .border_1()
+                                        .border_color(theme.accent.opacity(0.65))
+                                        .bg(theme.accent.opacity(if checked { 0.16 } else { 0.08 }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(tab) = this.tabs.current_mut() {
+                                                tab.edits.push(Edit::FormFill(
+                                                    crate::pdf::forms::FormFieldUpdate {
+                                                        name: name.clone(),
+                                                        value: None,
+                                                        checked: Some(next),
+                                                    },
+                                                ));
+                                                tab.undone.clear();
+                                                this.schedule_autosave(cx);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .when(checked, |box_el| {
+                                            box_el.child(
+                                                crate::ui::kit::icon(
+                                                    crate::ui::icon::Icon::Check,
+                                                    theme.ink,
+                                                )
+                                                .size(px((w.min(h) * 0.78).max(10.0))),
+                                            )
+                                        }),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            )
             .children(self.cited_rects(page).iter().map(|rect| {
                 div()
                     .absolute()

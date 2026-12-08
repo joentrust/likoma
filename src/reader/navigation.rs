@@ -57,6 +57,10 @@ impl Reader {
                     Ok(Ok(Some(paths))) => {
                         this.open_paths(paths, window, cx);
                         if this.tabs.current().is_some() {
+                            if after == super::chrome::Overlay::Sign {
+                                this.chrome.mode = super::chrome::Mode::Annotate;
+                                this.chrome.tool = super::chrome::Tool::Check;
+                            }
                             this.set_overlay(after, cx);
                         }
                     }

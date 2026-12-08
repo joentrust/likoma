@@ -206,6 +206,7 @@ impl Reader {
                     Input::Page => self.chrome.page_input.insert(&line),
                     Input::Agent => self.agent.composer.insert(&line),
                     Input::SignName => self.chrome.sign_name.insert(&line),
+                    Input::FillText => self.chrome.fill_text.insert(&line),
                     Input::Password => self.chrome.password.insert(&line),
                     Input::Zoom => self.chrome.zoom_input.insert(&line),
                     Input::None => false,
@@ -215,6 +216,9 @@ impl Reader {
                 }
                 if edited && self.chrome.input == Input::Find {
                     self.schedule_search(cx);
+                }
+                if edited && self.chrome.input == Input::FillText {
+                    self.sync_inline_text(cx);
                 }
             }
             cx.stop_propagation();
@@ -306,6 +310,17 @@ impl Reader {
                 _ => {
                     cx.stop_propagation();
                     cx.notify();
+                }
+            },
+            Input::FillText => match self.chrome.fill_text.handle(keystroke) {
+                FieldKey::Ignored => {}
+                FieldKey::Submit | FieldKey::Cancel => {
+                    self.finish_inline_text(cx);
+                    cx.stop_propagation();
+                }
+                _ => {
+                    self.sync_inline_text(cx);
+                    cx.stop_propagation();
                 }
             },
             Input::Zoom => match self.chrome.zoom_input.handle(keystroke) {

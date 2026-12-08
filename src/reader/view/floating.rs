@@ -115,6 +115,10 @@ impl Tool {
             Self::Draw => "Drawing",
             Self::Shape => "Drawing shapes",
             Self::Text => "Adding text boxes",
+            Self::Check => "Checkmark",
+            Self::Cross => "Cross",
+            Self::Oval => "Circle",
+            Self::Date => "Date",
             Self::Stamp => "Adding stamps",
         }
     }
@@ -174,9 +178,63 @@ impl Reader {
                     .right(px(110.0))
                     .child(self.stamps(cx))
             });
+            let marks = (self.chrome.overlay == Overlay::Marks).then(|| {
+                div()
+                    .absolute()
+                    .top(px(44.0))
+                    .right(px(160.0))
+                    .child(self.marks_menu(cx))
+            });
+            let sign_menu = (self.chrome.overlay == Overlay::SignMenu).then(|| {
+                div()
+                    .absolute()
+                    .top(px(44.0))
+                    .right(px(72.0))
+                    .child(self.sign_menu(cx))
+            });
             layers.push(
-                layer_top_center(div().relative().child(self.tools(cx)).children(stamps))
-                    .into_any_element(),
+                layer_top_center(
+                    div()
+                        .relative()
+                        .child(self.tools(cx))
+                        .children(stamps)
+                        .children(marks)
+                        .children(sign_menu),
+                )
+                .into_any_element(),
+            );
+        } else if has_document
+            && self.chrome.mode == Mode::Read
+            && let Some(tab) = self.tabs.current()
+            && !tab.form_fields.is_empty()
+        {
+            let count = tab.form_fields.len();
+            let theme = self.chrome.theme;
+            layers.push(
+                layer_top_center(
+                    floating(&theme)
+                        .id("form-pill")
+                        .occlude()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .child(div().text_color(theme.ink).child(format!(
+                            "{count} form field{} · Click boxes on page to tick",
+                            if count == 1 { "" } else { "s" }
+                        )))
+                        .child(separator(&theme))
+                        .child(
+                            icon_button("form-annotate", Icon::Pen, &theme, Tone::Plain, true)
+                                .child("Fill & Sign")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_mode(Mode::Annotate, window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element(),
             );
         }
         if reading && self.chrome.find_open {
@@ -751,8 +809,17 @@ impl Reader {
                 if value == Tool::Stamp {
                     this.chrome.tool = value;
                     this.set_overlay(Overlay::Stamps, cx);
-                } else if matches!(value, Tool::Select | Tool::Draw | Tool::Shape)
-                    || value.markup().is_some()
+                } else if matches!(
+                    value,
+                    Tool::Select
+                        | Tool::Draw
+                        | Tool::Shape
+                        | Tool::Text
+                        | Tool::Check
+                        | Tool::Cross
+                        | Tool::Oval
+                        | Tool::Date
+                ) || value.markup().is_some()
                 {
                     this.chrome.overlay = Overlay::None;
                     this.choose_tool(value, cx);
@@ -809,11 +876,71 @@ impl Reader {
             .child(tool("tool-draw", Icon::Draw, Tool::Draw))
             .child(tool("tool-shape", Icon::Rect, Tool::Shape))
             .child(tool("tool-text", Icon::Text, Tool::Text))
+            .child(tool(
+                "tool-mark",
+                match self.chrome.mark_kind {
+                    Tool::Cross => Icon::Close,
+                    Tool::Oval => Icon::Rect,
+                    _ => Icon::Check,
+                },
+                self.chrome.mark_kind,
+            ))
+            .child(
+                icon_button(
+                    "tool-mark-more",
+                    Icon::ChevronDown,
+                    &theme,
+                    if self.chrome.overlay == Overlay::Marks {
+                        Tone::Active
+                    } else {
+                        Tone::Plain
+                    },
+                    true,
+                )
+                .w(px(20.0))
+                .min_w(px(20.0))
+                .px(px(2.0))
+                .on_click(cx.listener(|this, _, _, cx| this.set_overlay(Overlay::Marks, cx))),
+            )
+            .child(
+                icon_button(
+                    "tool-date",
+                    Icon::Note,
+                    &theme,
+                    if current == Tool::Date {
+                        Tone::Active
+                    } else {
+                        Tone::Plain
+                    },
+                    true,
+                )
+                .child("Date")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.chrome.overlay = Overlay::None;
+                    this.choose_tool(Tool::Date, cx);
+                })),
+            )
             .child(tool("tool-stamp", Icon::Stamp, Tool::Stamp))
             .child(
-                icon_button("tool-sign", Icon::Sign, &theme, Tone::Plain, true)
-                    .child("Sign")
-                    .on_click(cx.listener(|this, _, _, cx| this.set_overlay(Overlay::Sign, cx))),
+                icon_button(
+                    "tool-sign",
+                    Icon::Sign,
+                    &theme,
+                    if matches!(self.chrome.overlay, Overlay::Sign | Overlay::SignMenu) {
+                        Tone::Active
+                    } else {
+                        Tone::Plain
+                    },
+                    true,
+                )
+                .child("Sign")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.signing.saved.is_empty() {
+                        this.set_overlay(Overlay::Sign, cx);
+                    } else {
+                        this.set_overlay(Overlay::SignMenu, cx);
+                    }
+                })),
             )
             .child(separator(&theme))
             .child(
@@ -832,6 +959,123 @@ impl Reader {
                             this.set_mode(Mode::Annotate, window, cx)
                         }),
                     ),
+            )
+    }
+
+    fn marks_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.chrome.theme;
+        let items = [
+            ("mark-check", Icon::Check, "Checkmark", Tool::Check),
+            ("mark-cross", Icon::Close, "Cross", Tool::Cross),
+            ("mark-oval", Icon::Rect, "Circle option", Tool::Oval),
+        ];
+        floating(&theme)
+            .id("marks-menu")
+            .occlude()
+            .w(px(184.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(items.into_iter().map(|(id, glyph, title, kind)| {
+                let hover = theme.hover;
+                let selected = self.chrome.mark_kind == kind;
+                clickable(id)
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(12.5))
+                    .text_color(if selected {
+                        theme.accent_strong
+                    } else {
+                        theme.ink
+                    })
+                    .when(selected, |row| row.bg(theme.accent_soft))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chrome.mark_kind = kind;
+                        this.chrome.overlay = Overlay::None;
+                        this.choose_tool(kind, cx);
+                    }))
+                    .child(icon(glyph, theme.muted))
+                    .child(title)
+            }))
+    }
+
+    fn sign_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.chrome.theme;
+        let hover = theme.hover;
+        floating(&theme)
+            .id("sign-menu")
+            .occlude()
+            .w(px(268.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .children(self.signing.saved.iter().enumerate().map(|(index, saved)| {
+                let title = saved.typed.clone().unwrap_or_else(|| saved.label.clone());
+                clickable(("saved-sig", index))
+                    .h(px(36.0))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.place_saved_signature(index, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(Icon::Sign, theme.accent_strong))
+                            .child(div().text_size(px(13.0)).text_color(theme.ink).child(title)),
+                    )
+                    .child(
+                        icon_button(
+                            ("delete-saved-sig", index),
+                            Icon::Close,
+                            &theme,
+                            Tone::Plain,
+                            true,
+                        )
+                        .w(px(22.0))
+                        .min_w(px(22.0))
+                        .h(px(22.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_saved_signature(index, cx);
+                        })),
+                    )
+            }))
+            .child(div().h(px(1.0)).my(px(2.0)).bg(theme.hairline))
+            .child(
+                clickable("new-saved-sig")
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(12.5))
+                    .text_color(theme.ink)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chrome.overlay = Overlay::Sign;
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Plus, theme.muted))
+                    .child("New signature or initials..."),
             )
     }
 
