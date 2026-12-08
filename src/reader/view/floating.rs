@@ -967,7 +967,7 @@ impl Reader {
             )
             .child(
                 icon_button("quick-note", Icon::Note, &theme, Tone::Plain, true)
-                    .on_click(cx.listener(|this, _, _, cx| this.unavailable("Adding notes", cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.note_selection(cx))),
             )
             .child(
                 icon_button("quick-lookup", Icon::Lookup, &theme, Tone::Plain, true)
