@@ -57,6 +57,8 @@ impl Reader {
                 self.receive_highlight(call, cx);
             } else if matches!(call.request, Request::AddNote { .. }) {
                 self.receive_notes(call, cx);
+            } else if matches!(call.request, Request::FillForm { .. }) {
+                self.receive_form_fill(call, cx);
             } else {
                 let reply = self.answer_call(&call.request, window, cx);
                 call.answer(reply);
@@ -261,6 +263,88 @@ impl Reader {
         cx.notify();
     }
 
+    pub(super) fn receive_form_fill(&mut self, call: Call, cx: &mut Context<Self>) {
+        let Request::FillForm { path, fields } = &call.request else {
+            return;
+        };
+        let index = match self.tab_for(Some(path)) {
+            Ok(index) => index,
+            Err(reply) => return call.answer(reply),
+        };
+        if let Err(reply) = self.check_highlight(index, 1) {
+            return call.answer(reply);
+        }
+        if fields.is_empty() {
+            return call.answer(refuse("No form fields were provided."));
+        }
+        let items = fields
+            .iter()
+            .map(|field| {
+                let display = match (&field.value, field.checked) {
+                    (Some(value), _) => value.clone(),
+                    (None, Some(true)) => "Checked".into(),
+                    (None, Some(false)) => "Unchecked".into(),
+                    (None, None) => "(unchanged)".into(),
+                };
+                (field.name.clone(), display)
+            })
+            .collect();
+        let title = format!(
+            "Allow {} to fill {} form field{} in {}?",
+            self.agent.name,
+            fields.len(),
+            if fields.len() == 1 { "" } else { "s" },
+            self.tabs.entries[index].title(),
+        );
+        self.agent.next_approval += 1;
+        let request = APPROVAL_BASE + self.agent.next_approval;
+        let choice = |id: &str, name: &str, kind| Choice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        };
+        self.agent.conversation.permission(
+            request,
+            title,
+            items,
+            vec![
+                choice(ALLOW_ONCE, "Apply fields", ChoiceKind::AllowOnce),
+                choice(REJECT, "Reject", ChoiceKind::RejectOnce),
+            ],
+        );
+        self.agent.waiting.insert(request, call);
+        cx.notify();
+    }
+
+    fn apply_form_fill(&mut self, request: &Request, cx: &mut Context<Self>) -> Reply {
+        let Request::FillForm { path, fields } = request else {
+            return refuse("Not a form fill request.");
+        };
+        let index = match self.tab_for(Some(path)) {
+            Ok(index) => index,
+            Err(reply) => return reply,
+        };
+        if let Err(reply) = self.check_highlight(index, 1) {
+            return reply;
+        }
+        let tab = &mut self.tabs.entries[index];
+        for update in fields {
+            tab.edits.push(Edit::FormFill(update.clone()));
+        }
+        tab.undone.clear();
+        let title = tab.title();
+        self.schedule_autosave(cx);
+        cx.notify();
+        Reply::Done {
+            message: format!(
+                "Queued {} form field update{} for {}. Save to write them into the PDF.",
+                fields.len(),
+                if fields.len() == 1 { "" } else { "s" },
+                title
+            ),
+        }
+    }
+
     pub(super) fn settle_highlight(
         &mut self,
         request: u64,
@@ -270,29 +354,21 @@ impl Reader {
         let Some(call) = self.agent.waiting.remove(&request) else {
             return;
         };
-        let is_note = matches!(call.request, Request::AddNote { .. });
-        let reply = match choice.as_deref() {
-            Some(ALLOW_ALWAYS) => {
-                if is_note {
-                    self.agent.allow_notes = true;
-                    self.apply_notes(&call.request, cx)
-                } else {
-                    self.agent.allow_highlights = true;
-                    self.apply_highlight(&call.request, cx)
-                }
+        let reply = match (&call.request, choice.as_deref()) {
+            (Request::AddNote { .. }, Some(ALLOW_ALWAYS)) => {
+                self.agent.allow_notes = true;
+                self.apply_notes(&call.request, cx)
             }
-            Some(ALLOW_ONCE) => {
-                if is_note {
-                    self.apply_notes(&call.request, cx)
-                } else {
-                    self.apply_highlight(&call.request, cx)
-                }
+            (Request::AddNote { .. }, Some(ALLOW_ONCE)) => self.apply_notes(&call.request, cx),
+            (Request::AddNote { .. }, _) => refuse("The user declined this note."),
+            (Request::FillForm { .. }, Some(ALLOW_ONCE)) => self.apply_form_fill(&call.request, cx),
+            (Request::FillForm { .. }, _) => refuse("The user declined filling the form."),
+            (_, Some(ALLOW_ALWAYS)) => {
+                self.agent.allow_highlights = true;
+                self.apply_highlight(&call.request, cx)
             }
-            _ => refuse(if is_note {
-                "The user declined this note."
-            } else {
-                "The user declined this highlight."
-            }),
+            (_, Some(ALLOW_ONCE)) => self.apply_highlight(&call.request, cx),
+            (_, _) => refuse("The user declined this highlight."),
         };
         call.answer(reply);
     }
@@ -561,6 +637,7 @@ impl Reader {
             },
             Request::Highlight { .. } => self.apply_highlight(request, cx),
             Request::AddNote { .. } => self.apply_notes(request, cx),
+            Request::FillForm { .. } => self.apply_form_fill(request, cx),
         }
     }
 }

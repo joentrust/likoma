@@ -75,7 +75,7 @@ impl Reader {
                     }
                     continue;
                 }
-                Edit::DeleteExisting { .. } => continue,
+                Edit::FormFill(_) | Edit::DeleteExisting { .. } => continue,
             };
             let color: gpui::Hsla = gpui::rgb(markup.color).into();
             for rect in markup.on_page(page) {

@@ -118,6 +118,7 @@ pub(crate) enum Edit {
     Stamp(Stamp),
     Picture(Picture),
     Note(Note),
+    FormFill(super::forms::FormFieldUpdate),
     DeleteExisting { page: usize, index: usize },
 }
 
@@ -129,6 +130,7 @@ impl Edit {
             Self::Stamp(stamp) => stamp.page,
             Self::Picture(picture) => picture.page,
             Self::Note(note) => note.page,
+            Self::FormFill(_) => 0,
             Self::DeleteExisting { page, .. } => *page,
         }
     }
@@ -140,6 +142,7 @@ impl Edit {
             Self::Stamp(stamp) => stamp.color,
             Self::Picture(_) => 0x1c3d8f,
             Self::Note(note) => note.color,
+            Self::FormFill(_) => 0x1f6feb,
             Self::DeleteExisting { .. } => 0xcf222e,
         }
     }
@@ -155,6 +158,7 @@ impl Edit {
             Self::Stamp(_) => "Stamp",
             Self::Picture(_) => "Signature",
             Self::Note(_) => "Note",
+            Self::FormFill(_) => "Form field",
             Self::DeleteExisting { .. } => "Deleted annotation",
         }
     }
@@ -176,7 +180,7 @@ impl Edit {
             Self::Stamp(stamp) => stamp.bounds = bounds,
             Self::Picture(picture) => picture.bounds = bounds,
             Self::Note(note) => note.bounds = bounds,
-            Self::Markup(_) | Self::DeleteExisting { .. } => {}
+            Self::Markup(_) | Self::FormFill(_) | Self::DeleteExisting { .. } => {}
         }
     }
 
@@ -191,6 +195,7 @@ impl Edit {
             Self::Stamp(stamp) => &stamp.label,
             Self::Picture(_) => "Signature image",
             Self::Note(note) => &note.body,
+            Self::FormFill(update) => &update.name,
             Self::DeleteExisting { .. } => "Remove existing PDF annotation",
         }
     }
@@ -531,6 +536,7 @@ pub(crate) fn read_annotations(document: &PdfDocument<'_>) -> Vec<ExistingAnnota
 
 pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()> {
     let mut deletions: Vec<(usize, usize)> = Vec::new();
+    let mut form_updates: Vec<super::forms::FormFieldUpdate> = Vec::new();
     for edit in edits {
         let markup = match edit {
             Edit::Markup(markup) => markup,
@@ -548,6 +554,10 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
             }
             Edit::Note(placed) => {
                 note(document, placed)?;
+                continue;
+            }
+            Edit::FormFill(update) => {
+                form_updates.push(update.clone());
                 continue;
             }
             Edit::DeleteExisting { page, index } => {
@@ -591,6 +601,9 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
                 }
             }
         }
+    }
+    if !form_updates.is_empty() {
+        super::forms::apply(document, &form_updates)?;
     }
     deletions.sort_unstable();
     deletions.dedup();

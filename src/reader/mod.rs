@@ -303,6 +303,16 @@ impl Reader {
                         tab.existing_annotations = annotations;
                         cx.notify();
                     }
+                } else if let Event::FormFields { session, fields } = event {
+                    if let Some(tab) = self
+                        .tabs
+                        .entries
+                        .iter_mut()
+                        .find(|tab| tab.session == session)
+                    {
+                        tab.form_fields = fields;
+                        cx.notify();
+                    }
                 } else if let Event::Saved { session, result } = event {
                     self.finish_save(session, result, window, cx);
                 } else if let Event::Organized { session, result } = event {
@@ -420,7 +430,8 @@ impl Reader {
             | Event::SearchDone { .. }
             | Event::SearchFailed { .. }
             | Event::Outline { .. }
-            | Event::Annotations { .. } => {}
+            | Event::Annotations { .. }
+            | Event::FormFields { .. } => {}
         }
         if self.image.is_some() && self.tabs.current().is_some_and(|tab| tab.fit_page_pending) {
             self.fit_page_now(window, cx);

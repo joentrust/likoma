@@ -103,7 +103,7 @@ impl Reader {
             }));
         let body: AnyElement = match current {
             InspectorTab::Selection => self.inspector_selection(cx),
-            InspectorTab::Document => self.inspector_document(),
+            InspectorTab::Document => self.inspector_document(cx),
             InspectorTab::Signatures => empty_state(
                 &theme,
                 Icon::Sign,
@@ -206,7 +206,7 @@ impl Reader {
             .into_any_element()
     }
 
-    fn inspector_document(&self) -> AnyElement {
+    fn inspector_document(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.chrome.theme;
         let Some(tab) = self.tabs.current() else {
             return div().into_any_element();
@@ -220,6 +220,49 @@ impl Reader {
                 .text_color(theme.faint)
                 .child(text.to_string())
         };
+        let forms_section = (!tab.form_fields.is_empty()).then(|| {
+            let mut list = section(&theme, "Form fields");
+            for (index, field) in tab.form_fields.iter().enumerate() {
+                let name = field.name.clone();
+                let value = match field.kind {
+                    crate::pdf::forms::FormFieldKind::Checkbox => {
+                        let checked = !field.checked;
+                        clickable(("form-check", index))
+                            .text_color(theme.accent_strong)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(tab) = this.tabs.current_mut() {
+                                    tab.edits.push(crate::pdf::markup::Edit::FormFill(
+                                        crate::pdf::forms::FormFieldUpdate {
+                                            name: name.clone(),
+                                            value: None,
+                                            checked: Some(checked),
+                                        },
+                                    ));
+                                    tab.undone.clear();
+                                    this.schedule_autosave(cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if field.checked {
+                                "Checked"
+                            } else {
+                                "Unchecked"
+                            })
+                            .into_any_element()
+                    }
+                    _ => div()
+                        .child(if field.value.is_empty() {
+                            "(empty)".to_string()
+                        } else {
+                            field.value.clone()
+                        })
+                        .into_any_element(),
+                };
+                list = list.child(row(&theme, &field.name, value));
+            }
+            list
+        });
         div()
             .flex()
             .flex_col()
@@ -235,6 +278,7 @@ impl Reader {
                         mono(folder_label(&tab.path)).text_size(px(11.0)),
                     )),
             )
+            .children(forms_section)
             .child(section(&theme, "Properties").child(pending(
                 "Title, author, dates and producer are not available yet.",
             )))

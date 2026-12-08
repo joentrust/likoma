@@ -1,5 +1,7 @@
 use crate::pdf::{
-    bind, markup, render,
+    bind,
+    forms::{self, FormFields},
+    markup, render,
     search::{self, Query},
     text::{self, TextRect},
     tools::{self, DocumentInfo, Outline, SearchResults, TextRange},
@@ -58,6 +60,11 @@ enum Request {
         page: usize,
         max_side: u32,
         reply: Reply<RenderedPage>,
+    },
+    FormFields {
+        path: PathBuf,
+        password: Option<String>,
+        reply: Reply<FormFields>,
     },
 }
 
@@ -315,6 +322,18 @@ fn run(engine: Pdfium, requests: mpsc::Receiver<Request>) {
                     .and_then(|doc| render_page_png(doc, page, max_side));
                 let _ = reply.send(result);
             }
+            Request::FormFields {
+                path,
+                password,
+                reply,
+            } => {
+                let result = document(&engine, &mut cache, &path, password.as_deref()).map(|doc| {
+                    FormFields {
+                        fields: forms::list(doc),
+                    }
+                });
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -429,6 +448,19 @@ impl Engine {
             password,
             page,
             max_side,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn form_fields(
+        &self,
+        path: PathBuf,
+        password: Option<String>,
+    ) -> Result<FormFields, String> {
+        self.call(|reply| Request::FormFields {
+            path,
+            password,
             reply,
         })
         .await

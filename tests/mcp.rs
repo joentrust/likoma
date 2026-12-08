@@ -145,6 +145,7 @@ fn mcp_server_serves_read_only_pdf_tools_over_stdio() {
             "document_info",
             "get_outline",
             "get_text",
+            "list_form_fields",
             "render_page_image",
             "search"
         ]
@@ -299,6 +300,7 @@ fn attached_mcp_server_acts_on_the_open_window() {
         [
             "add_note",
             "document_info",
+            "fill_form_fields",
             "get_open_document",
             "get_open_documents",
             "get_outline",
@@ -306,6 +308,7 @@ fn attached_mcp_server_acts_on_the_open_window() {
             "get_text",
             "goto_page",
             "highlight",
+            "list_form_fields",
             "render_page_image",
             "search"
         ]

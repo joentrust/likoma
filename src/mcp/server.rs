@@ -1,6 +1,7 @@
 use super::engine::{Engine, resolve};
 use crate::bridge::{self, Mark, NoteItem, OpenDocuments, Reply, Request, SelectionInfo, TabInfo};
 use crate::pdf::{
+    forms::{FormFieldUpdate, FormFields},
     search::Query,
     tools::{
         DEFAULT_MAX_CHARS, DEFAULT_MAX_RESULTS, DocumentInfo, Outline, SearchResults, TextRange,
@@ -74,14 +75,24 @@ pub(crate) struct Highlighted {
 #[schemars(transform = RestrictFormats::default())]
 pub(crate) struct EmptyParams {}
 
-const ATTACHED_TOOLS: [&str; 6] = [
+const ATTACHED_TOOLS: [&str; 7] = [
     "get_open_document",
     "get_open_documents",
     "get_selection",
     "goto_page",
     "highlight",
     "add_note",
+    "fill_form_fields",
 ];
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = RestrictFormats::default())]
+pub(crate) struct FillFormParams {
+    #[schemars(description = PATH_DESCRIPTION)]
+    path: Option<String>,
+    #[schemars(description = "Form field updates to apply after user approval")]
+    fields: Vec<FormFieldUpdate>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(transform = RestrictFormats::default())]
@@ -454,6 +465,47 @@ impl PdfServer {
                 rendered.page, rendered.width, rendered.height
             )),
         ]))
+    }
+
+    #[tool(
+        description = "List interactive AcroForm fields in a PDF (name, type, page, current value, checked state, and options)",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_form_fields(
+        &self,
+        Parameters(params): Parameters<PathParams>,
+    ) -> Result<Json<FormFields>, String> {
+        let path = self.target(params.path).await?;
+        let password = self.password_for(&path).await;
+        self.engine.form_fields(path, password).await.map(Json)
+    }
+
+    #[tool(
+        description = "Fill AcroForm fields in a shared open PDF. Changes are queued as unsaved edits after user approval",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn fill_form_fields(
+        &self,
+        Parameters(params): Parameters<FillFormParams>,
+    ) -> Result<String, String> {
+        if params.fields.is_empty() {
+            return Err("fields must not be empty".into());
+        }
+        let path = self.target(params.path).await?;
+        match self
+            .reader(Request::FillForm {
+                path: path.to_string_lossy().into_owned(),
+                fields: params.fields,
+            })
+            .await?
+        {
+            Reply::Done { message } => Ok(message),
+            _ => Err("Likoma sent an unexpected reply".into()),
+        }
     }
 
     #[tool(

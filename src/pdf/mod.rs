@@ -1,4 +1,5 @@
 pub(crate) mod export;
+pub(crate) mod forms;
 mod library;
 pub(crate) mod markup;
 pub(crate) mod pages;
@@ -140,6 +141,10 @@ pub enum Event {
         session: u64,
         annotations: Vec<markup::ExistingAnnotation>,
     },
+    FormFields {
+        session: u64,
+        fields: Vec<forms::FormFieldInfo>,
+    },
     Page {
         generation: u64,
         view: ViewKey,
@@ -173,7 +178,8 @@ impl Event {
             | Self::SearchDone { .. }
             | Self::SearchFailed { .. }
             | Self::Outline { .. }
-            | Self::Annotations { .. } => None,
+            | Self::Annotations { .. }
+            | Self::FormFields { .. } => None,
             Self::Text { generation, .. }
             | Self::Metadata { generation, .. }
             | Self::Page { generation, .. }

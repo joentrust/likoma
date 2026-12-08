@@ -2,6 +2,7 @@ use super::column::Column;
 use super::{jumps::Jumps, outline::OutlineTree};
 use crate::pdf::{
     PageSizes,
+    forms::FormFieldInfo,
     markup::{Edit, ExistingAnnotation},
     pages::PageOp,
 };
@@ -36,6 +37,7 @@ pub(super) struct DocumentTab {
     pub lock: Option<Lock>,
     pub unlocked_password: Option<String>,
     pub existing_annotations: Vec<ExistingAnnotation>,
+    pub form_fields: Vec<FormFieldInfo>,
     pub sizes: Option<PageSizes>,
     pub column: Option<Rc<Column>>,
     pub follow_scroll: bool,
@@ -72,6 +74,7 @@ impl DocumentTab {
             lock: None,
             unlocked_password: None,
             existing_annotations: Vec::new(),
+            form_fields: Vec::new(),
             sizes: None,
             column: None,
             follow_scroll: false,
