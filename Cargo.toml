@@ -41,8 +41,11 @@ winresource = "=0.1.34"
 gpui = { version = "=0.2.2", default-features = false, features = ["test-support"] }
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 [profile.dev]
 debug = 1
