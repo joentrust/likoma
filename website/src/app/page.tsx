@@ -41,13 +41,23 @@ const FEATURES: Feature[] = [
     status: "next",
   },
   {
-    title: "Open from Finder",
-    body: "Open With and double-click open straight into a tab, even when the app is already running.",
+    title: "Fill and sign",
+    body: "Tick AcroForm checkboxes directly on the page, place vector checkmarks, crosses, circles, inline text and today's date, and reuse saved signatures.",
     status: "next",
   },
   {
-    title: "Pick up where you left off",
-    body: "Recent files reopen on the page and zoom you left them at.",
+    title: "Annotations, notes and permanent redaction",
+    body: "Highlight, draw, stamp, attach sticky notes, remove existing PDF annotations, or permanently strip redacted text and pixels.",
+    status: "next",
+  },
+  {
+    title: "Organize, combine and unlock",
+    body: "Reorder, rotate, insert, delete and extract pages, combine PDFs, export images or flattened copies, and open password-protected files.",
+    status: "next",
+  },
+  {
+    title: "Open from Finder and resume",
+    body: "Open With and double-click open straight into tabs, and recent files reopen on the page and zoom you left them at.",
     status: "next",
   },
 ];
@@ -74,26 +84,26 @@ const BENEFITS = [
 const USES = [
   [
     "Summarize this contract and list every deadline.",
-    "A short summary with each date cited to its clause and page.",
+    "A short summary with each date cited to its clause and page, ready to save as a note.",
   ],
   [
     "Where does it say we can cancel?",
     "The exact passages, highlighted on the page after you approve.",
   ],
   [
-    "Compare section 4 with the appendix.",
-    "Differences explained side by side, each linked to its page.",
+    "Compare these two open agreements.",
+    "Differences across shared tabs explained side by side, each linked to its document and page.",
   ],
   [
-    "Which pages could you not read?",
-    "Scanned pages are named, never skipped silently.",
+    "Fill this form and mark private account numbers for redaction.",
+    "Proposed form values and redactions wait for your confirmation before anything changes.",
   ],
 ];
 
 const FAQ = [
   [
     "Does Likoma send my documents anywhere?",
-    "No. The reader works entirely on your computer. When the agent panel arrives, your document is only shared with the agent you choose, through that agent's own connection.",
+    "No. The reader works entirely on your computer. In the agent panel, your document is only shared with the local agent you choose, through that agent's own connection.",
   ],
   [
     "Which agents will work?",
@@ -102,7 +112,7 @@ const FAQ = [
   ["Is it free?", "Yes. Likoma is free and open source under the MIT license."],
   [
     "Can it read scanned PDFs?",
-    "Not yet. Pages without a text layer are reported as unreadable. On-device OCR is being considered for the agent release.",
+    "Yes in the next release. Likoma uses native on-device OCR (Apple Vision on macOS and built-in OCR on Windows) plus bounded page-image rendering so agents can inspect charts, diagrams and scanned pages.",
   ],
 ];
 

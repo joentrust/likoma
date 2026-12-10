@@ -83,6 +83,30 @@ const TOOLS: Tool[] = [
     description: "Every match with its page and position on the page.",
   },
   {
+    name: "render_page_image",
+    kind: "Read",
+    description:
+      "Renders a bounded PNG of a page so the agent can inspect charts, diagrams and scanned layouts visually.",
+  },
+  {
+    name: "ocr_page",
+    kind: "Read",
+    description:
+      "Runs native on-device OCR (Apple Vision on macOS, built-in OCR on Windows) on scanned pages.",
+  },
+  {
+    name: "list_form_fields",
+    kind: "Read",
+    description:
+      "Lists AcroForm fields, their types, current values, checked states and options.",
+  },
+  {
+    name: "get_open_document / get_open_documents",
+    kind: "Read",
+    description:
+      "Lists the active tab or every tab you chose to share in multi-document context.",
+  },
+  {
     name: "get_selection",
     kind: "Read",
     description:
@@ -96,12 +120,24 @@ const TOOLS: Tool[] = [
   {
     name: "highlight",
     kind: "Asks first",
-    description: "Marks passages on the page, after you approve.",
+    description: "Marks passages across shared documents, after you approve.",
   },
   {
     name: "add_note",
     kind: "Asks first",
-    description: "Adds a note to a page, after you approve.",
+    description: "Attaches sticky notes to cited passages, after you approve.",
+  },
+  {
+    name: "fill_form_fields",
+    kind: "Asks first",
+    description:
+      "Queues AcroForm field values and checkboxes after you review and approve them.",
+  },
+  {
+    name: "redact",
+    kind: "Asks first",
+    description:
+      "Marks passages for permanent redaction after explicit confirmation (never auto-approved).",
   },
 ];
 
@@ -143,15 +179,15 @@ const TRUST: [string, string][] = [
 const OPEN_QUESTIONS: [string, string][] = [
   [
     "Scanned pages",
-    "Pages without a text layer cannot be read yet. On-device text recognition, Vision on macOS and the built-in recognizer on Windows, is being considered. Until then those pages are reported as not covered.",
+    "Native on-device OCR (Apple Vision on macOS and built-in OCR on Windows) and bounded page-image rendering are now built for the next release, so agents can inspect scanned pages and charts without uploading files to a third-party OCR service.",
   ],
   [
-    "Very long documents",
-    "The tools keep every read small, but how well an agent summarizes hundreds of pages depends on that agent. We will measure it with real agents before making claims.",
+    "Multi-document context and locked files",
+    "You can share multiple open tabs with the agent at once for cross-document comparison, and tabs you have already unlocked in the window can be read by the attached agent without writing passwords to disk.",
   ],
   [
     "Which agents, exactly",
-    "Claude Code, Codex and Gemini CLI are the first targets. Setup steps differ by agent, and the reader will say clearly when none is installed.",
+    "Claude Code, Codex and Gemini CLI are detected automatically when installed. Setup steps differ by agent, and the reader says clearly when none is installed.",
   ],
 ];
 
