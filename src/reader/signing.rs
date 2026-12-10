@@ -1,12 +1,21 @@
-use super::{Reader, chrome::Overlay};
+use super::{
+    Reader,
+    chrome::{Input, Overlay, Tool},
+};
 use crate::pdf::{
-    markup::{Edit, Picture, Signature, SketchKind, Stamp},
+    markup::{Edit, Picture, Signature, SketchKind, Stamp, TextFill},
     text::TextRect,
 };
 use crate::ui::kit::Status;
 use gpui::{Bounds, Context, PathPromptOptions, Pixels, Point, RenderImage, Window, px};
-use std::path::Path;
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub(super) const INKS: [u32; 3] = [0x1c3d8f, 0x1d2024, 0xb42318];
 pub(super) const OUTLINE_OFFSET: f32 = 6.0;
@@ -86,7 +95,82 @@ pub(super) fn load_picture(path: &Path) -> anyhow::Result<LoadedPicture> {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SavedSignature {
+    pub label: String,
+    pub strokes: Vec<Vec<[f32; 2]>>,
+    pub typed: Option<String>,
+    pub color: u32,
+    pub aspect: f32,
+}
+
+fn signatures_file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::recent::data_dir().map(|dir| dir.join("signatures.json"))
+}
+
+fn load_saved_signatures() -> Vec<SavedSignature> {
+    let Some(path) = signatures_file() else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn store_saved_signatures(items: &[SavedSignature]) {
+    let Some(path) = signatures_file() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(items) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub(super) fn today_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn mark_strokes(kind: Tool) -> (Vec<Vec<[f32; 2]>>, f32) {
+    match kind {
+        Tool::Cross => (
+            vec![
+                vec![[0.18, 0.18], [0.82, 0.82]],
+                vec![[0.82, 0.18], [0.18, 0.82]],
+            ],
+            1.0,
+        ),
+        Tool::Oval => {
+            let mut ring = Vec::with_capacity(25);
+            for step in 0..=24 {
+                let angle = (step as f32 / 24.0) * std::f32::consts::TAU;
+                ring.push([0.5 + 0.44 * angle.cos(), 0.5 + 0.42 * angle.sin()]);
+            }
+            (vec![ring], 1.7)
+        }
+        _ => (vec![vec![[0.14, 0.54], [0.40, 0.80], [0.86, 0.20]]], 1.0),
+    }
+}
+
 pub(super) struct Signing {
     pub picture: Option<LoadedPicture>,
     pub placed_pictures: Vec<LoadedPicture>,
@@ -94,6 +178,21 @@ pub(super) struct Signing {
     pub drawing: bool,
     pub pad: Rc<Cell<Bounds<Pixels>>>,
     pub placing: Option<Placing>,
+    pub saved: Vec<SavedSignature>,
+}
+
+impl Default for Signing {
+    fn default() -> Self {
+        Self {
+            picture: None,
+            placed_pictures: Vec::new(),
+            strokes: Vec::new(),
+            drawing: false,
+            pad: Rc::new(Cell::new(Bounds::default())),
+            placing: None,
+            saved: load_saved_signatures(),
+        }
+    }
 }
 
 impl Signing {
@@ -414,8 +513,18 @@ impl Reader {
             ink,
         ) {
             Ok(picture) => {
+                let name = self.chrome.sign_name.text.trim().to_string();
                 self.signing.picture = Some(picture);
                 self.place_signature_image(cx);
+                if !name.is_empty() {
+                    self.remember_signature(SavedSignature {
+                        label: name.clone(),
+                        strokes: Vec::new(),
+                        typed: Some(name),
+                        color: ink,
+                        aspect: 3.0,
+                    });
+                }
             }
             Err(error) => self.show_toast(
                 Status::Info,
@@ -537,7 +646,104 @@ impl Reader {
                 bottom: top + height,
             },
             color,
-            strokes: Arc::new(strokes),
+            strokes: Arc::new(strokes.clone()),
+            kind: SketchKind::Signature,
+            weight: None,
+        }));
+        tab.undone.clear();
+        let session = tab.session;
+        let index = tab.edits.len() - 1;
+        self.remember_signature(SavedSignature {
+            label: format!("Signature {}", self.signing.saved.len() + 1),
+            strokes,
+            typed: None,
+            color,
+            aspect: shape,
+        });
+        self.signing.placing = Some(Placing {
+            session,
+            index,
+            drag: None,
+        });
+        self.selection = None;
+        self.chrome.overlay = Overlay::None;
+        self.show_toast(
+            Status::Info,
+            &format!("Signature added to page {}", page + 1),
+            "Drag it into place or drag a corner to resize it. Press Enter when it is right.",
+            cx,
+        );
+    }
+
+    fn remember_signature(&mut self, item: SavedSignature) {
+        if self
+            .signing
+            .saved
+            .iter()
+            .any(|existing| existing.strokes == item.strokes && existing.typed == item.typed)
+        {
+            return;
+        }
+        self.signing.saved.insert(0, item);
+        self.signing.saved.truncate(8);
+        store_saved_signatures(&self.signing.saved);
+    }
+
+    pub(super) fn delete_saved_signature(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.signing.saved.len() {
+            self.signing.saved.remove(index);
+            store_saved_signatures(&self.signing.saved);
+            if self.signing.saved.is_empty() && self.chrome.overlay == Overlay::SignMenu {
+                self.chrome.overlay = Overlay::None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn place_saved_signature(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(saved) = self.signing.saved.get(index).cloned() else {
+            return;
+        };
+        if let Some(typed) = saved.typed {
+            self.chrome.sign_name.clear();
+            self.chrome.sign_name.insert(&typed);
+            self.chrome.sign_ink = INKS
+                .iter()
+                .position(|&color| color == saved.color)
+                .unwrap_or(0);
+            self.place_typed_signature(cx);
+            return;
+        }
+        if !self.can_edit(cx) {
+            return;
+        }
+        self.finish_placement(cx);
+        let Some(tab) = self.tabs.current() else {
+            return;
+        };
+        let page = tab.page;
+        let (page_shape, center) = self.placement_center(page);
+        let mut width = PLACED_WIDTH;
+        let mut height = width * page_shape / saved.aspect.max(0.4);
+        if height > PLACED_MAX_HEIGHT {
+            width *= PLACED_MAX_HEIGHT / height;
+            height = PLACED_MAX_HEIGHT;
+        }
+        let left = (1.0 - width) / 2.0;
+        let top = (center - height / 2.0).clamp(0.0, 1.0 - height);
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        tab.edits.push(Edit::Signature(Signature {
+            page,
+            bounds: TextRect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            color: saved.color,
+            strokes: Arc::new(saved.strokes),
             kind: SketchKind::Signature,
             weight: None,
         }));
@@ -549,12 +755,163 @@ impl Reader {
         });
         self.selection = None;
         self.chrome.overlay = Overlay::None;
-        self.show_toast(
-            Status::Info,
-            &format!("Signature added to page {}", page + 1),
-            "Drag it into place or drag a corner to resize it. Press Enter when it is right.",
-            cx,
-        );
+        cx.notify();
+    }
+
+    pub(super) fn place_mark_at(
+        &mut self,
+        page: usize,
+        point: [f32; 2],
+        kind: Tool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        self.finish_placement(cx);
+        let (strokes, aspect) = mark_strokes(kind);
+        let (page_shape, _) = self.placement_center(page);
+        let width = (self.chrome.mark_scale * aspect).clamp(0.015, 0.18);
+        let height = (width * page_shape / aspect).clamp(0.012, 0.14);
+        let left = (point[0] - width / 2.0).clamp(0.0, 1.0 - width);
+        let top = (point[1] - height / 2.0).clamp(0.0, 1.0 - height);
+        let color = INKS[self.chrome.sign_ink % INKS.len()];
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        tab.edits.push(Edit::Signature(Signature {
+            page,
+            bounds: TextRect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            color,
+            strokes: Arc::new(strokes),
+            kind: SketchKind::Signature,
+            weight: Some(0.0032),
+        }));
+        tab.undone.clear();
+        self.signing.placing = Some(Placing {
+            session: tab.session,
+            index: tab.edits.len() - 1,
+            drag: None,
+        });
+        self.selection = None;
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    pub(super) fn place_date_at(&mut self, page: usize, point: [f32; 2], cx: &mut Context<Self>) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        self.finish_placement(cx);
+        let width = 0.16_f32;
+        let height = 0.028_f32;
+        let left = (point[0] - width * 0.2).clamp(0.0, 1.0 - width);
+        let top = (point[1] - height / 2.0).clamp(0.0, 1.0 - height);
+        let color = INKS[self.chrome.sign_ink % INKS.len()];
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        tab.edits.push(Edit::TextFill(TextFill {
+            page,
+            bounds: TextRect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            color,
+            text: today_iso(),
+            font_size: 12.0,
+        }));
+        tab.undone.clear();
+        self.signing.placing = Some(Placing {
+            session: tab.session,
+            index: tab.edits.len() - 1,
+            drag: None,
+        });
+        self.selection = None;
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    pub(super) fn place_inline_text_at(
+        &mut self,
+        page: usize,
+        point: [f32; 2],
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        self.finish_placement(cx);
+        let width = 0.28_f32;
+        let height = 0.032_f32;
+        let left = point[0].clamp(0.0, 1.0 - width);
+        let top = (point[1] - height / 2.0).clamp(0.0, 1.0 - height);
+        let color = INKS[self.chrome.sign_ink % INKS.len()];
+        let Some(tab) = self.tabs.current_mut() else {
+            return;
+        };
+        tab.edits.push(Edit::TextFill(TextFill {
+            page,
+            bounds: TextRect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            color,
+            text: String::new(),
+            font_size: 12.0,
+        }));
+        tab.undone.clear();
+        self.signing.placing = Some(Placing {
+            session: tab.session,
+            index: tab.edits.len() - 1,
+            drag: None,
+        });
+        self.chrome.fill_text.clear();
+        self.chrome.input = Input::FillText;
+        self.selection = None;
+        cx.notify();
+    }
+
+    pub(super) fn sync_inline_text(&mut self, cx: &mut Context<Self>) {
+        let Some(placing) = self.signing.placing else {
+            return;
+        };
+        let text = self.chrome.fill_text.text.clone();
+        if let Some(tab) = self
+            .tabs
+            .current_mut()
+            .filter(|tab| tab.session == placing.session)
+            && let Some(Edit::TextFill(fill)) = tab.edits.get_mut(placing.index)
+        {
+            fill.text = text;
+            self.schedule_autosave(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_inline_text(&mut self, cx: &mut Context<Self>) {
+        self.chrome.input = Input::None;
+        if let Some(placing) = self.signing.placing
+            && let Some(tab) = self
+                .tabs
+                .current_mut()
+                .filter(|tab| tab.session == placing.session)
+            && let Some(Edit::TextFill(fill)) = tab.edits.get(placing.index)
+            && fill.text.trim().is_empty()
+        {
+            tab.edits.remove(placing.index);
+            self.signing.placing = None;
+        }
+        cx.notify();
     }
 
     pub(super) fn placement_press(

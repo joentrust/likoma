@@ -83,7 +83,7 @@ impl Geometry {
         (point.0.is_finite() && point.1.is_finite()).then_some(point)
     }
 
-    fn rect(&self, left: f32, top: f32, right: f32, bottom: f32) -> Option<TextRect> {
+    pub(super) fn rect(&self, left: f32, top: f32, right: f32, bottom: f32) -> Option<TextRect> {
         let corners = [
             self.point(left, top),
             self.point(right, top),

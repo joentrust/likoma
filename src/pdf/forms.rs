@@ -1,3 +1,4 @@
+use super::text::{Geometry, TextRect};
 use anyhow::{Result, bail};
 use pdfium_render::prelude::*;
 use schemars::JsonSchema;
@@ -13,7 +14,7 @@ pub(crate) enum FormFieldKind {
     List,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct FormFieldInfo {
     pub page: usize,
     pub name: String,
@@ -21,9 +22,11 @@ pub(crate) struct FormFieldInfo {
     pub value: String,
     pub checked: bool,
     pub options: Vec<String>,
+    #[serde(skip)]
+    pub bounds: Option<TextRect>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct FormFields {
     pub fields: Vec<FormFieldInfo>,
 }
@@ -38,7 +41,17 @@ pub(crate) struct FormFieldUpdate {
 pub(crate) fn list(document: &PdfDocument<'_>) -> Vec<FormFieldInfo> {
     let mut fields = Vec::new();
     for (page_index, page) in document.pages().iter().enumerate() {
+        let geometry = Geometry::of(&page).ok();
         for annotation in page.annotations().iter() {
+            let bounds = geometry.as_ref().and_then(|geom| {
+                let rect = annotation.bounds().ok()?;
+                geom.rect(
+                    rect.left().value,
+                    rect.top().value,
+                    rect.right().value,
+                    rect.bottom().value,
+                )
+            });
             let Some(widget) = annotation.as_widget_annotation() else {
                 continue;
             };
@@ -57,6 +70,7 @@ pub(crate) fn list(document: &PdfDocument<'_>) -> Vec<FormFieldInfo> {
                     value: text.value().unwrap_or_default(),
                     checked: false,
                     options: Vec::new(),
+                    bounds,
                 },
                 PdfFormField::Checkbox(box_field) => FormFieldInfo {
                     page: page_index + 1,
@@ -65,6 +79,7 @@ pub(crate) fn list(document: &PdfDocument<'_>) -> Vec<FormFieldInfo> {
                     value: String::new(),
                     checked: box_field.is_checked().unwrap_or(false),
                     options: Vec::new(),
+                    bounds,
                 },
                 PdfFormField::RadioButton(radio) => FormFieldInfo {
                     page: page_index + 1,
@@ -73,6 +88,7 @@ pub(crate) fn list(document: &PdfDocument<'_>) -> Vec<FormFieldInfo> {
                     value: String::new(),
                     checked: radio.is_checked().unwrap_or(false),
                     options: Vec::new(),
+                    bounds,
                 },
                 PdfFormField::ComboBox(combo) => FormFieldInfo {
                     page: page_index + 1,
@@ -85,6 +101,7 @@ pub(crate) fn list(document: &PdfDocument<'_>) -> Vec<FormFieldInfo> {
                         .iter()
                         .filter_map(|option| option.label().cloned())
                         .collect(),
+                    bounds,
                 },
                 PdfFormField::ListBox(list_box) => FormFieldInfo {
                     page: page_index + 1,
@@ -97,6 +114,7 @@ pub(crate) fn list(document: &PdfDocument<'_>) -> Vec<FormFieldInfo> {
                         .iter()
                         .filter_map(|option| option.label().cloned())
                         .collect(),
+                    bounds,
                 },
                 _ => continue,
             };
