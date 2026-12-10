@@ -33,6 +33,50 @@ impl Reader {
         .detach();
     }
 
+    pub(super) fn open_then(
+        &mut self,
+        after: super::chrome::Overlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.picker_open {
+            return;
+        }
+        self.picker_open = true;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open PDF".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = paths.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picker_open = false;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        this.open_paths(paths, window, cx);
+                        if this.tabs.current().is_some() {
+                            if after == super::chrome::Overlay::Sign {
+                                this.chrome.mode = super::chrome::Mode::Annotate;
+                                this.chrome.tool = super::chrome::Tool::Check;
+                            }
+                            this.set_overlay(after, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        this.notice =
+                            Some("The file picker could not be opened. Please try again.".into())
+                    }
+                }
+                this.focus.focus(window);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_paths(
         &mut self,
         paths: Vec<PathBuf>,

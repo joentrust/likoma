@@ -186,6 +186,48 @@ impl Reader {
         cx.notify();
     }
 
+    pub(super) fn note_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        let Some(selection) = self.selection.as_ref().filter(|sel| !sel.is_empty()) else {
+            return;
+        };
+        let (pages, summary) = match self.collect_marks(selection) {
+            Ok(result) => result,
+            Err(refusal) => {
+                self.show_toast(refusal.status, refusal.title, &refusal.message, cx);
+                return;
+            }
+        };
+        if let Some(first) = pages.first()
+            && let Some(tab) = self.tabs.current_mut()
+        {
+            let top = first
+                .rects
+                .first()
+                .map_or(0.08, |rect| rect.top.clamp(0.04, 0.92));
+            tab.edits.push(Edit::Note(markup::Note {
+                page: first.page,
+                bounds: crate::pdf::text::TextRect {
+                    left: 0.91,
+                    top,
+                    right: 0.96,
+                    bottom: (top + 0.04).min(0.98),
+                },
+                color: 0x1f6feb,
+                quote: summary.clone(),
+                body: summary,
+            }));
+            tab.undone.clear();
+        }
+        self.selection = None;
+        self.sidebar = true;
+        self.chrome.panel = super::chrome::Panel::Notes;
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
     pub(super) fn redact_selection(&mut self, cx: &mut Context<Self>) {
         if !self.can_edit(cx) {
             return;

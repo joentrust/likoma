@@ -93,7 +93,7 @@ impl Reader {
                                     "Complete a form or add a signature",
                                 )
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| this.unavailable("Filling and signing", cx),
+                                    |this, _, window, cx| this.open_then(Overlay::Sign, window, cx),
                                 )),
                             )
                             .child(
@@ -104,7 +104,9 @@ impl Reader {
                                     "PDF to images or text",
                                 )
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| this.unavailable("Converting files", cx),
+                                    |this, _, window, cx| {
+                                        this.open_then(Overlay::Export, window, cx)
+                                    },
                                 )),
                             ),
                     )

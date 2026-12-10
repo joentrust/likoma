@@ -107,14 +107,28 @@ impl Reader {
         frame: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.chrome.mode != Mode::Annotate
-            || !matches!(self.chrome.tool, Tool::Draw | Tool::Shape)
-        {
+        if self.chrome.mode != Mode::Annotate {
             return false;
         }
         let Some(point) = on_page(frame, position) else {
             return false;
         };
+        match self.chrome.tool {
+            Tool::Check | Tool::Cross | Tool::Oval => {
+                self.place_mark_at(page, point, self.chrome.tool, cx);
+                return true;
+            }
+            Tool::Date => {
+                self.place_date_at(page, point, cx);
+                return true;
+            }
+            Tool::Text => {
+                self.place_inline_text_at(page, point, cx);
+                return true;
+            }
+            Tool::Draw | Tool::Shape => {}
+            _ => return false,
+        }
         if !self.can_edit(cx) {
             return true;
         }

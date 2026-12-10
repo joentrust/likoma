@@ -112,12 +112,22 @@ pub(crate) struct ExistingAnnotation {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TextFill {
+    pub page: usize,
+    pub bounds: TextRect,
+    pub color: u32,
+    pub text: String,
+    pub font_size: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Edit {
     Markup(Markup),
     Signature(Signature),
     Stamp(Stamp),
     Picture(Picture),
     Note(Note),
+    TextFill(TextFill),
     FormFill(super::forms::FormFieldUpdate),
     Redaction(super::redact::Redaction),
     DeleteExisting { page: usize, index: usize },
@@ -131,6 +141,7 @@ impl Edit {
             Self::Stamp(stamp) => stamp.page,
             Self::Picture(picture) => picture.page,
             Self::Note(note) => note.page,
+            Self::TextFill(fill) => fill.page,
             Self::FormFill(_) => 0,
             Self::Redaction(redaction) => redaction.page,
             Self::DeleteExisting { page, .. } => *page,
@@ -144,6 +155,7 @@ impl Edit {
             Self::Stamp(stamp) => stamp.color,
             Self::Picture(_) => 0x1c3d8f,
             Self::Note(note) => note.color,
+            Self::TextFill(fill) => fill.color,
             Self::FormFill(_) => 0x1f6feb,
             Self::Redaction(_) => 0xcf222e,
             Self::DeleteExisting { .. } => 0xcf222e,
@@ -161,6 +173,7 @@ impl Edit {
             Self::Stamp(_) => "Stamp",
             Self::Picture(_) => "Signature",
             Self::Note(_) => "Note",
+            Self::TextFill(_) => "Text",
             Self::FormFill(_) => "Form field",
             Self::Redaction(_) => "Redaction",
             Self::DeleteExisting { .. } => "Deleted annotation",
@@ -174,6 +187,7 @@ impl Edit {
             }
             Self::Stamp(stamp) => Some((stamp.page, stamp.bounds)),
             Self::Picture(picture) => Some((picture.page, picture.bounds)),
+            Self::TextFill(fill) => Some((fill.page, fill.bounds)),
             _ => None,
         }
     }
@@ -184,6 +198,7 @@ impl Edit {
             Self::Stamp(stamp) => stamp.bounds = bounds,
             Self::Picture(picture) => picture.bounds = bounds,
             Self::Note(note) => note.bounds = bounds,
+            Self::TextFill(fill) => fill.bounds = bounds,
             Self::Markup(_)
             | Self::FormFill(_)
             | Self::Redaction(_)
@@ -202,6 +217,7 @@ impl Edit {
             Self::Stamp(stamp) => &stamp.label,
             Self::Picture(_) => "Signature image",
             Self::Note(note) => &note.body,
+            Self::TextFill(fill) => &fill.text,
             Self::FormFill(update) => &update.name,
             Self::Redaction(redaction) => &redaction.quote,
             Self::DeleteExisting { .. } => "Remove existing PDF annotation",
@@ -489,6 +505,37 @@ fn picture(document: &PdfDocument<'_>, picture: &Picture) -> Result<()> {
     Ok(())
 }
 
+fn text_fill(document: &mut PdfDocument<'_>, fill: &TextFill) -> Result<()> {
+    let content = fill.text.trim();
+    if content.is_empty() {
+        return Ok(());
+    }
+    let font = document.fonts_mut().helvetica();
+    let mut page = document
+        .pages()
+        .get(fill.page as i32)
+        .with_context(|| format!("Page {} is no longer in this PDF.", fill.page + 1))?;
+    let geometry = Geometry::of(&page)?;
+    let frame = quad(&geometry, &fill.bounds)
+        .with_context(|| format!("The text on page {} has no usable position.", fill.page + 1))?;
+    let mut object = PdfPageTextObject::new(
+        document,
+        content,
+        font,
+        PdfPoints::new(fill.font_size.clamp(6.0, 48.0)),
+    )?;
+    object.set_fill_color(PdfColor::new(
+        (fill.color >> 16) as u8,
+        (fill.color >> 8) as u8,
+        fill.color as u8,
+        255,
+    ))?;
+    object.translate(PdfPoints::new(frame.left), PdfPoints::new(frame.bottom))?;
+    page.objects_mut().add_text_object(object)?;
+    page.regenerate_content()?;
+    Ok(())
+}
+
 fn note(document: &PdfDocument<'_>, item: &Note) -> Result<()> {
     let mut page = document
         .pages()
@@ -563,6 +610,10 @@ pub(super) fn apply(document: &mut PdfDocument<'_>, edits: &[Edit]) -> Result<()
             }
             Edit::Note(placed) => {
                 note(document, placed)?;
+                continue;
+            }
+            Edit::TextFill(placed) => {
+                text_fill(document, placed)?;
                 continue;
             }
             Edit::FormFill(update) => {
