@@ -3373,7 +3373,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "block",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "gpui",
  "image",
  "objc",
